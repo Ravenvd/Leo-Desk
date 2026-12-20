@@ -177,8 +177,16 @@ void main() {
   }
 
   Future<void> saveWindowsBill(Bill bill, BillItem item) async {
-    await bills.insert(bill: bill, items: [item]);
-    await bills.markSynced(bill.uuid);
+    await database.transaction((txn) async {
+      final billMap = bill.toMap()
+        ..remove('id')
+        ..['sync_status'] = 'synced';
+      final billId = await txn.insert('bills', billMap);
+      final itemMap = item.toMap()
+        ..remove('id')
+        ..['bill_id'] = billId;
+      await txn.insert('bill_items', itemMap);
+    });
   }
 
   test('same invoice UUID returns the complete Windows invoice graph', () async {
