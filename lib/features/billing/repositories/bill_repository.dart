@@ -99,6 +99,30 @@ class BillRepository {
     final db = await _db;
 
     return db.transaction((txn) async {
+      // Resolve UUID identity before inspecting any client-supplied foreign
+      // keys. A retry must receive the complete Windows graph even if its
+      // stale payload contains obsolete customer/order references.
+      var existingRows = await txn.query('bills');
+      var existingBills = existingRows
+          .map(Bill.fromMap)
+          .toList(growable: false);
+      final sameUuid = existingBills.where(
+        (bill) => bill.uuid == incomingBill.uuid,
+      );
+      if (sameUuid.isNotEmpty) {
+        final canonical = sameUuid.first;
+        final itemRows = await txn.query(
+          'bill_items',
+          where: 'bill_id = ?',
+          whereArgs: [canonical.id],
+          orderBy: 'id ASC',
+        );
+        return BillSyncReconciliation(
+          bill: canonical,
+          items: itemRows.map(BillItem.fromMap).toList(growable: false),
+        );
+      }
+
       if (incomingItems.isEmpty) {
         throw StateError('A bill must contain at least one item.');
       }
@@ -134,69 +158,51 @@ class BillRepository {
         orderId = orders.first['id'] as int;
       }
 
-      var existingRows = await txn.query('bills');
-      var existingBills = existingRows
-          .map(Bill.fromMap)
-          .toList(growable: false);
-      final engine = const SyncEngine();
-
-      final existingIdentity = engine.reconcileNumberedRecord<Bill>(
-        incomingRecord: incomingBill,
-        existingRecords: existingBills,
-        uuidOf: (record) => record.uuid,
-        numberOf: (record) => record.billNumber,
-        withCanonicalNumber: (record, number) =>
-            record.copyWith(billNumber: number),
-      );
-
-      // An existing UUID is already canonical. Do not replace its graph with
-      // a possibly stale copy from another device.
-      if (!existingIdentity.isNewRecord) {
-        final canonical = existingIdentity.canonicalRecord;
-        final itemRows = await txn.query(
-          'bill_items',
-          where: 'bill_id = ?',
-          whereArgs: [canonical.id],
-          orderBy: 'id ASC',
-        );
-        return BillSyncReconciliation(
-          bill: canonical,
-          items: itemRows.map(BillItem.fromMap).toList(growable: false),
-        );
-      }
-
-      // Different UUIDs claiming the same order use the same deterministic
-      // creation-time/UUID priority on every device.
+      // A different UUID cannot take over an order that already has a bill.
       if (incomingBill.orderUuid != null) {
         final orderOwners = await txn.query(
           'bills',
+          columns: ['uuid'],
           where: 'order_uuid = ? AND uuid != ?',
           whereArgs: [incomingBill.orderUuid, incomingBill.uuid],
+          limit: 1,
         );
-        for (final ownerMap in orderOwners) {
-          final owner = Bill.fromMap(ownerMap);
-          if (_compareBillPriority(incomingBill, owner) >= 0) {
-            throw StateError(
-              'A higher-priority bill already exists for this order.',
-            );
-          }
-          final ownerId = owner.id;
-          await txn.delete(
-            'bill_items',
-            where: 'bill_id = ?',
-            whereArgs: [ownerId],
-          );
-          await txn.delete('bills', where: 'id = ?', whereArgs: [ownerId]);
+        if (orderOwners.isNotEmpty) {
+          throw StateError('A different bill already exists for this order.');
         }
       }
 
       existingRows = await txn.query('bills');
-      existingBills = existingRows.map(Bill.fromMap).toList(growable: false);
-      final incoming = incomingBill.copyWith(
+      existingBills = existingRows
+          .map(Bill.fromMap)
+          .toList(growable: false);
+
+      // Android sends a UUID placeholder, not a proposed Windows number.
+      // Derive a Windows number before collision reconciliation.
+      final requestedNumber = incomingBill.billNumber.trim();
+      var canonicalCandidate = incomingBill;
+      if (requestedNumber.isEmpty ||
+          requestedNumber.startsWith('PENDING-')) {
+        final highestLocalId = existingBills.fold<int>(
+          0,
+          (highest, bill) => bill.id != null && bill.id! > highest
+              ? bill.id!
+              : highest,
+        );
+        canonicalCandidate = incomingBill.copyWith(
+          billNumber: _formatBillNumber(
+            incomingBill.billDate,
+            highestLocalId + 1,
+          ),
+        );
+      }
+
+      final incoming = canonicalCandidate.copyWith(
         customerId: customers.first['id'] as int,
         orderId: orderId,
         syncStatus: 'synced',
       );
+      final engine = const SyncEngine();
       final decision = engine.reconcileNumberedRecord<Bill>(
         incomingRecord: incoming,
         existingRecords: existingBills,
