@@ -250,9 +250,8 @@ class SyncManager {
 
       // A successful HTTP response can still describe a Windows-local edit
       // or deletion tombstone. Never force those over an Android pending row.
-      if (canonicalAsset.syncStatus == Asset.syncStatusDeletedPending ||
-          (canonicalAsset.syncStatus == Asset.syncStatusPending &&
-              canonicalAsset.uuid != asset.uuid)) {
+      if (canonicalAsset.syncStatus == Asset.syncStatusPending ||
+          canonicalAsset.syncStatus == Asset.syncStatusDeletedPending) {
         continue;
       }
 
