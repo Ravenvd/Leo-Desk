@@ -290,12 +290,9 @@ class BillRepository {
               whereArgs: [bill.orderUuid, bill.uuid],
             );
 
-      for (final conflictMap in orderConflicts) {
-        final conflict = Bill.fromMap(conflictMap);
-        if (_compareBillPriority(bill, conflict) >= 0) {
-          return false;
-        }
-      }
+      // A different UUID already owns this order's bill relationship.
+      // Do not replace that bill or discard its line items during a pull.
+      if (orderConflicts.isNotEmpty) return false;
 
       // A Windows host assigns its own number. On a client, retain the
       // canonical number supplied by Windows and protect unrelated owners.
@@ -397,14 +394,6 @@ class BillRepository {
         '${billDate.month.toString().padLeft(2, '0')}'
         '${billDate.day.toString().padLeft(2, '0')}';
     return 'BILL-$date-${id.toString().padLeft(6, '0')}';
-  }
-
-  /// Returns negative when [left] wins, positive when [right] wins.
-  /// UUID comparison guarantees identical resolution when timestamps match.
-  int _compareBillPriority(Bill left, Bill right) {
-    final timestampComparison = left.createdAt.compareTo(right.createdAt);
-    if (timestampComparison != 0) return timestampComparison;
-    return left.uuid.compareTo(right.uuid);
   }
 
   Future<List<Bill>> getPending() async {
