@@ -672,8 +672,8 @@ void main() {
     final serverBill = (await serverBills.getAll()).singleWhere(
       (bill) => bill.uuid == androidBill.uuid,
     );
-    expect(localBill.billNumber, 'BILL-000001A');
-    expect(serverBill.billNumber, 'BILL-000001A');
+    expect(localBill.billNumber, 'BILL-20260101-000001A');
+    expect(serverBill.billNumber, 'BILL-20260101-000001A');
     expect(
       (await clientBills.getItems(localBill.id!)).single.uuid,
       'financial-suffix-android-bill-item',
