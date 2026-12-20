@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:leo_desk/core/database/app_database.dart';
 import 'package:leo_desk/features/staff/models/staff.dart';
@@ -361,9 +363,21 @@ void main() {
   test(
     'staff relationships reconcile by UUID across different local IDs',
     () async {
-      final sourceDb = await AppDatabase.openTestDatabase(path: ':memory:');
+      final tempDirectory = await Directory.systemTemp.createTemp(
+        'leo_desk_staff_sync_',
+      );
+      final sourceDb = await AppDatabase.openTestDatabase(
+        path: '${tempDirectory.path}${Platform.pathSeparator}source.db',
+      );
+      final targetDb = await AppDatabase.openTestDatabase(
+        path: '${tempDirectory.path}${Platform.pathSeparator}target.db',
+      );
+      addTearDown(() async {
+        await sourceDb.close();
+        await targetDb.close();
+        await tempDirectory.delete(recursive: true);
+      });
       final source = StaffRepository(database: sourceDb);
-      final targetDb = await AppDatabase.openTestDatabase(path: ':memory:');
       final target = StaffRepository(database: targetDb);
       final now = DateTime(2026, 11, 5);
 
@@ -464,8 +478,6 @@ void main() {
       expect(paymentRows.single['staff_id'], isNot(9999));
       expect(paymentRows.single['amount_paise'], payment.amountPaise);
 
-      await sourceDb.close();
-      await targetDb.close();
     },
   );
 }
