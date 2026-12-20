@@ -247,6 +247,14 @@ class SyncManager {
       final canonicalPayload = await _client.sendAsset(asset);
       if (canonicalPayload == null) continue;
       final canonicalAsset = Asset.fromMap(canonicalPayload);
+
+      // A successful HTTP response can still describe a Windows-local edit
+      // or deletion tombstone. Never force those over an Android pending row.
+      if (canonicalAsset.syncStatus == Asset.syncStatusPending ||
+          canonicalAsset.syncStatus == Asset.syncStatusDeletedPending) {
+        continue;
+      }
+
       final applied = await _assetRepository.upsertFromSync(
         canonicalAsset,
         force: true,
