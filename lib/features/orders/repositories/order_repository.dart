@@ -272,19 +272,11 @@ class OrderRepository {
       );
 
       if (existingWithOrderNumber.isNotEmpty) {
-        final conflictingOrder = existingWithOrderNumber.first;
-        if (!force && conflictingOrder['sync_status'] == 'pending') {
-          return false;
-        }
-
-        final conflictingOrderId = conflictingOrder['id'] as int;
-        if (!force &&
-            await _hasPendingOrderDependencies(txn, conflictingOrderId)) {
-          return false;
-        }
-
-        // Keep this replacement atomic with the incoming order graph.
-        await _deleteOrderGraph(txn, conflictingOrderId);
+        // A number collision between different UUIDs is a genuine identity
+        // conflict. Never delete a local order (or its invoices/bills) merely
+        // to make room for a pulled canonical record. Leave this record
+        // deferred until the collision is resolved explicitly.
+        return false;
       }
 
       final map =
@@ -316,50 +308,6 @@ class OrderRepository {
       }
       return true;
     });
-  }
-
-  Future<bool> _hasPendingOrderDependencies(
-    Transaction txn,
-    int orderId,
-  ) async {
-    for (final table in ['bills', 'invoices']) {
-      final pending = await txn.query(
-        table,
-        columns: ['id'],
-        where: 'order_id = ? AND sync_status IN (?, ?)',
-        whereArgs: [orderId, 'pending', 'deleted_pending'],
-        limit: 1,
-      );
-      if (pending.isNotEmpty) return true;
-    }
-    return false;
-  }
-
-  /// Removes an order and every local child rooted at that order.
-  ///
-  /// This is used only when Windows sends the canonical record for a UUID
-  /// whose order number is still occupied by a different local UUID.
-  /// Children are removed first because invoices and bills reference orders
-  /// with restrictive foreign keys.
-  Future<void> _deleteOrderGraph(Transaction txn, int orderId) async {
-    await txn.delete(
-      'bill_items',
-      where: 'bill_id IN (SELECT id FROM bills WHERE order_id = ?)',
-      whereArgs: [orderId],
-    );
-    await txn.delete('bills', where: 'order_id = ?', whereArgs: [orderId]);
-    await txn.delete(
-      'invoice_items',
-      where: 'invoice_id IN (SELECT id FROM invoices WHERE order_id = ?)',
-      whereArgs: [orderId],
-    );
-    await txn.delete('invoices', where: 'order_id = ?', whereArgs: [orderId]);
-    await txn.delete(
-      'order_items',
-      where: 'order_id = ?',
-      whereArgs: [orderId],
-    );
-    await txn.delete('orders', where: 'id = ?', whereArgs: [orderId]);
   }
 
   Future<int> updateOrderNumberAndMarkSynced(
