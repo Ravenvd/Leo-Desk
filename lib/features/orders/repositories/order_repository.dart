@@ -259,10 +259,9 @@ class OrderRepository {
         customerId = customers.first['id'] as int;
       }
 
-      // Windows owns canonical order numbers. A different local UUID may
-      // temporarily occupy the canonical number after offline reconciliation.
-      // Preserve pending local work and dependent financial records; retry this
-      // canonical order after those records have been synchronized.
+      // Windows owns canonical order numbers, but a different local UUID
+      // may already own the same number. Preserve that complete local graph
+      // and defer this canonical record until the collision is resolved.
       final existingWithOrderNumber = await txn.query(
         'orders',
         columns: ['id', 'uuid', 'sync_status'],
