@@ -163,7 +163,8 @@ class AssetRepository {
       if (sameUuid.isNotEmpty) return sameUuid.first;
 
       var candidate = incoming;
-      if (candidate.assetCode.trim().isEmpty) {
+      final requestedCode = candidate.assetCode.trim();
+      if (requestedCode.isEmpty || requestedCode.startsWith('PENDING-')) {
         final highestLocalId = existingAssets.fold<int>(
           0,
           (highest, asset) => asset.id != null && asset.id! > highest
@@ -185,8 +186,11 @@ class AssetRepository {
 
       if (!result.isNewRecord) return result.canonicalRecord;
 
+      // A successful push is already accepted by the Windows authority.
+      // Keep only genuinely local Windows edits pending; this new canonical
+      // record must be eligible for acknowledgement on Android.
       final canonical = result.canonicalRecord.copyWith(
-        syncStatus: Asset.syncStatusPending,
+        syncStatus: Asset.syncStatusSynced,
       );
       final map = canonical.toMap()..remove('id');
       final id = await txn.insert('assets', map);
