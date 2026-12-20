@@ -2012,6 +2012,7 @@ void main() {
       updatedAt: DateTime.utc(2026, 10, 30),
     );
     await windowsAssets.insert(windowsAsset);
+    await windowsAssets.markSynced(windowsAsset.uuid);
 
     final androidAsset = Asset(
       uuid: windowsAsset.uuid,
