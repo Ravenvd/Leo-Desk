@@ -1,3 +1,4 @@
+import '../../features/customers/models/customer.dart';
 import '../../features/billing/repositories/bill_repository.dart';
 import '../../features/customers/repositories/customer_repository.dart';
 import '../../features/expenses/models/expense.dart';
@@ -104,9 +105,9 @@ class SyncResult {
 /// relationships; local integer IDs are resolved independently on each device.
 /// Windows is authoritative when reconciling these records after the push attempt.
 ///
-/// Conflict rules are entity-specific. For bills, the earliest-created bill
-/// for an order wins regardless of sync status; UUID order breaks timestamp ties.
-/// Other repositories retain their existing pending-local/Windows rules.
+/// Windows resolves UUID authority and canonical numbering for syncable
+/// numbered records. Android applies canonical responses before acknowledging
+/// successful reconciliation.
 class SyncManager {
   final SyncClient _client;
   final CustomerRepository _customerRepository;
@@ -214,10 +215,16 @@ class SyncManager {
 
     // --- Push and pull staff profiles before their dependent records ---
     for (final staff in await _staffRepository.getPendingStaff()) {
-      if (await _client.sendStaffRecord('staff', staff.toMap())) {
-        await _staffRepository.markSynced('staff', staff.uuid);
-        staffRecordsPushed++;
-      }
+      final canonicalPayload = await _client.sendStaffProfileCanonical(
+        staff.toMap(),
+      );
+      if (canonicalPayload == null) continue;
+
+      final applied = await _staffRepository.upsertStaffFromSync(
+        canonicalPayload,
+        force: true,
+      );
+      if (applied) staffRecordsPushed++;
     }
     for (final record in await _client.fetchStaffRecords('staff')) {
       final applied = await _staffRepository.upsertStaffFromSync(record);
@@ -227,15 +234,26 @@ class SyncManager {
       }
     }
 
-    // --- Push pending assets ---
+    // --- Push pending assets; Windows returns the canonical UUID/code/data ---
     for (final asset in await _assetRepository.getPending()) {
-      if (await _client.sendAsset(asset)) {
-        if (asset.syncStatus == 'deleted_pending') {
+      if (asset.syncStatus == 'deleted_pending') {
+        if (await _client.sendAssetDeletion(asset.uuid)) {
           await _assetRepository.finalizeDeletion(asset.uuid);
-        } else {
-          await _assetRepository.markSynced(asset.uuid);
+          assetsPushed++;
         }
+        continue;
+      }
+
+      final canonicalPayload = await _client.sendAsset(asset);
+      if (canonicalPayload == null) continue;
+      final canonicalAsset = Asset.fromMap(canonicalPayload);
+      final applied = await _assetRepository.upsertFromSync(
+        canonicalAsset,
+        force: true,
+      );
+      if (applied) {
         assetsPushed++;
+        acknowledgedAssets.add(asset.uuid);
       }
     }
 
@@ -261,23 +279,31 @@ class SyncManager {
     }
     // --- Push pending customers ---
     for (final customer in await _customerRepository.getPending()) {
-      if (await _client.sendCustomer(customer)) {
-        await _customerRepository.markSynced(customer.uuid);
-        customersPushed++;
-      }
+      final canonicalPayload = await _client.sendCustomerCanonical(customer);
+      if (canonicalPayload == null) continue;
+
+      final canonicalCustomer = Customer.fromMap(canonicalPayload);
+      final applied = await _customerRepository.upsertFromSync(
+        canonicalCustomer,
+        force: true,
+      );
+      if (applied) customersPushed++;
     }
 
     // --- Pull customers (before bills, so bill customer links resolve) ---
     for (final customer in await _client.fetchCustomers()) {
-      final applied = await _customerRepository.upsertFromSync(customer);
+      final applied = await _customerRepository.upsertFromSync(
+        customer,
+        force: true,
+      );
       if (applied) {
         customersPulled++;
         acknowledgedCustomers.add(customer.uuid);
       }
     }
 
-    // Orders are the core sync graph. Reconcile the recent window by UUID
-    // before syncing invoices and bills, which depend on the order identity.
+    // Orders are the core sync graph. Resolve all pending local orders before
+    // pulling the complete Windows order namespace, then sync dependent records.
     final localCustomers = await _customerRepository.getAll();
     final customerUuidsById = {
       for (final customer in localCustomers) customer.id!: customer.uuid,
@@ -286,49 +312,68 @@ class SyncManager {
       for (final customer in localCustomers) customer.uuid: customer.id!,
     };
 
-    final recentLocalOrders = await _orderRepository.getRecent(limit: 100);
-    for (final order in recentLocalOrders) {
-      if (order.syncStatus != 'pending') continue;
-
+    // Push every pending order, not only a recent page. Windows resolves
+    // UUID authority and number suffixes and returns the canonical order graph.
+    for (final order in await _orderRepository.getPending()) {
       final customerUuid = customerUuidsById[order.customerId];
       if (customerUuid == null) continue;
 
       final items = await _orderRepository.getItems(order.id!);
-      final pushedOrderNumber = await _client.sendOrder(
+      final canonicalPayload = await _client.sendOrder(
         SyncOrder(
           order: order,
           items: items,
           customerUuid: customerUuid,
         ),
       );
+      if (canonicalPayload == null) continue;
 
-      if (pushedOrderNumber != null) {
-        if (pushedOrderNumber != order.orderNumber) {
-          await _orderRepository.updateOrderNumberAndMarkSynced(
-            order.uuid,
-            pushedOrderNumber,
-          );
-        } else {
-          await _orderRepository.markSynced(order.uuid);
-        }
-        ordersPushed++;
-      }
+      final canonicalCustomerUuid =
+          canonicalPayload['customer_uuid'] as String?;
+      if (canonicalCustomerUuid == null) continue;
+
+      final canonicalOrder = SyncOrder.fromMap(
+        canonicalPayload,
+        customerId: customerIdsByUuid[canonicalCustomerUuid] ?? 0,
+      );
+      final applied = await _orderRepository.upsertFromSync(
+        canonicalOrder.order,
+        canonicalOrder.items,
+        customerUuid: canonicalOrder.customerUuid,
+        force: true,
+      );
+      if (applied) ordersPushed++;
     }
 
-    // Pull the canonical recent Windows window after pushing local changes.
-    // UUID is the identity; order number is only a reconciled attribute.
-    for (final syncOrder in await _client.fetchOrders(
+    // Pull the complete canonical Windows order set. A bounded page could
+    // omit the UUID that owns a colliding number and delay safe reconciliation.
+    // Retry deferred rows: applying a colliding UUID's own canonical suffix may
+    // free the number needed by another Windows record in the same batch.
+    var deferredWindowsOrders = await _client.fetchOrders(
       customerIdsByUuid: customerIdsByUuid,
-      limit: 100,
-    )) {
-      final applied = await _orderRepository.upsertFromSync(
-        syncOrder.order,
-        syncOrder.items,
-      );
-      if (applied) {
-        ordersPulled++;
-        acknowledgedOrders.add(syncOrder.order.uuid);
+    );
+    while (deferredWindowsOrders.isNotEmpty) {
+      final deferredNextPass = <SyncOrder>[];
+      var appliedAny = false;
+
+      for (final syncOrder in deferredWindowsOrders) {
+        final applied = await _orderRepository.upsertFromSync(
+          syncOrder.order,
+          syncOrder.items,
+          customerUuid: syncOrder.customerUuid,
+          force: true,
+        );
+        if (applied) {
+          appliedAny = true;
+          ordersPulled++;
+          acknowledgedOrders.add(syncOrder.order.uuid);
+        } else {
+          deferredNextPass.add(syncOrder);
+        }
       }
+
+      if (!appliedAny) break;
+      deferredWindowsOrders = deferredNextPass;
     }
 
     // --- Push pending maintenance records after their assets ---
@@ -394,53 +439,102 @@ class SyncManager {
       }
     }
     // --- Push pending invoices ---
-    for (final invoice in await _invoiceRepository.getPending()) {
-      final items = await _invoiceRepository.getItems(invoice.id!);
-      if (await _client.sendInvoice(
-        SyncInvoice(invoice: invoice, items: items),
-      )) {
-        await _invoiceRepository.markSynced(invoice.uuid);
-        invoicesPushed++;
-      }
-    }
-
-    // --- Pull invoices ---
     final localOrderIdsByUuid = {
       for (final order in await _orderRepository.getAll()) order.uuid: order.id!,
     };
-    for (final syncInvoice in await _client.fetchInvoices(
+    for (final invoice in await _invoiceRepository.getPending()) {
+      final items = await _invoiceRepository.getItems(invoice.id!);
+      final canonicalPayload = await _client.sendInvoice(
+        SyncInvoice(invoice: invoice, items: items),
+      );
+      if (canonicalPayload == null) continue;
+
+      final canonicalCustomerUuid =
+          canonicalPayload['customer_uuid'] as String?;
+      final canonicalOrderUuid = canonicalPayload['order_uuid'] as String?;
+      if (canonicalCustomerUuid == null || canonicalOrderUuid == null) continue;
+
+      final canonicalInvoice = SyncInvoice.fromMap(
+        canonicalPayload,
+        customerId: customerIdsByUuid[canonicalCustomerUuid] ?? 0,
+        orderId: localOrderIdsByUuid[canonicalOrderUuid] ?? 0,
+      );
+      final applied = await _invoiceRepository.upsertFromSync(
+        canonicalInvoice.invoice,
+        canonicalInvoice.items,
+        force: true,
+      );
+      if (applied) invoicesPushed++;
+    }
+
+    // --- Pull canonical Windows invoices ---
+    var deferredWindowsInvoices = await _client.fetchInvoices(
       customerIdsByUuid: customerIdsByUuid,
       orderIdsByUuid: localOrderIdsByUuid,
-    )) {
-      final applied = await _invoiceRepository.upsertFromSync(
-        syncInvoice.invoice,
-        syncInvoice.items,
-      );
-      if (applied) {
-        invoicesPulled++;
-        acknowledgedInvoices.add(syncInvoice.invoice.uuid);
+    );
+    while (deferredWindowsInvoices.isNotEmpty) {
+      final deferredNextPass = <SyncInvoice>[];
+      var appliedAny = false;
+
+      for (final syncInvoice in deferredWindowsInvoices) {
+        final applied = await _invoiceRepository.upsertFromSync(
+          syncInvoice.invoice,
+          syncInvoice.items,
+          force: true,
+        );
+        if (applied) {
+          appliedAny = true;
+          invoicesPulled++;
+          acknowledgedInvoices.add(syncInvoice.invoice.uuid);
+        } else {
+          deferredNextPass.add(syncInvoice);
+        }
       }
+
+      if (!appliedAny) break;
+      deferredWindowsInvoices = deferredNextPass;
     }
 
     // --- Push pending bills ---
     for (final bill in await _billRepository.getPending()) {
       final items = await _billRepository.getItems(bill.id!);
-      if (await _client.sendBill(SyncBill(bill: bill, items: items))) {
-        await _billRepository.markSynced(bill.uuid);
-        billsPushed++;
-      }
+      final canonicalPayload = await _client.sendBill(
+        SyncBill(bill: bill, items: items),
+      );
+      if (canonicalPayload == null) continue;
+
+      final canonicalBill = SyncBill.fromMap(canonicalPayload);
+      final applied = await _billRepository.upsertFromSync(
+        canonicalBill.bill,
+        canonicalBill.items,
+        force: true,
+      );
+      if (applied) billsPushed++;
     }
 
-    // --- Pull bills ---
-    for (final syncBill in await _client.fetchBills()) {
-      final applied = await _billRepository.upsertFromSync(
-        syncBill.bill,
-        syncBill.items,
-      );
-      if (applied) {
-        billsPulled++;
-        acknowledgedBills.add(syncBill.bill.uuid);
+    // --- Pull canonical Windows bills ---
+    var deferredWindowsBills = await _client.fetchBills();
+    while (deferredWindowsBills.isNotEmpty) {
+      final deferredNextPass = <SyncBill>[];
+      var appliedAny = false;
+
+      for (final syncBill in deferredWindowsBills) {
+        final applied = await _billRepository.upsertFromSync(
+          syncBill.bill,
+          syncBill.items,
+          force: true,
+        );
+        if (applied) {
+          appliedAny = true;
+          billsPulled++;
+          acknowledgedBills.add(syncBill.bill.uuid);
+        } else {
+          deferredNextPass.add(syncBill);
+        }
       }
+
+      if (!appliedAny) break;
+      deferredWindowsBills = deferredNextPass;
     }
 
     // --- Push pending expenses ---
@@ -473,10 +567,17 @@ class SyncManager {
 
     // --- Staff attendance and payments depend on staff profiles ---
     for (final attendance in await _staffRepository.getPendingAttendance()) {
-      if (await _client.sendStaffRecord('staff_attendance', attendance.toMap())) {
-        await _staffRepository.markSynced('staff_attendance', attendance.uuid);
-        staffRecordsPushed++;
-      }
+      final canonicalPayload = await _client.sendStaffRecordCanonical(
+        'staff_attendance',
+        attendance.toMap(),
+      );
+      if (canonicalPayload == null) continue;
+
+      final applied = await _staffRepository.upsertAttendanceFromSync(
+        canonicalPayload,
+        force: true,
+      );
+      if (applied) staffRecordsPushed++;
     }
     for (final record in await _client.fetchStaffRecords('staff_attendance')) {
       final applied = await _staffRepository.upsertAttendanceFromSync(record);
@@ -487,10 +588,17 @@ class SyncManager {
     }
 
     for (final payment in await _staffRepository.getPendingPayments()) {
-      if (await _client.sendStaffRecord('staff_payments', payment.toMap())) {
-        await _staffRepository.markSynced('staff_payments', payment.uuid);
-        staffRecordsPushed++;
-      }
+      final canonicalPayload = await _client.sendStaffRecordCanonical(
+        'staff_payments',
+        payment.toMap(),
+      );
+      if (canonicalPayload == null) continue;
+
+      final applied = await _staffRepository.upsertPaymentFromSync(
+        canonicalPayload,
+        force: true,
+      );
+      if (applied) staffRecordsPushed++;
     }
     for (final record in await _client.fetchStaffRecords('staff_payments')) {
       final applied = await _staffRepository.upsertPaymentFromSync(record);

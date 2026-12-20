@@ -1,8 +1,21 @@
 import 'package:sqflite/sqflite.dart';
 
 import '../../../core/database/app_database.dart';
+import '../../../core/sync/sync_engine.dart';
 import '../models/order.dart';
 import '../models/order_item.dart';
+
+class OrderSyncReconciliation {
+  final Order order;
+  final List<OrderItem> items;
+  final String customerUuid;
+
+  const OrderSyncReconciliation({
+    required this.order,
+    required this.items,
+    required this.customerUuid,
+  });
+}
 
 class OrderRepository {
   final Database? database;
@@ -63,10 +76,7 @@ class OrderRepository {
 
   Future<List<Order>> getAll() async {
     final db = await _db;
-    final maps = await db.query(
-      'orders',
-      orderBy: 'order_date DESC, id DESC',
-    );
+    final maps = await db.query('orders', orderBy: 'order_date DESC, id DESC');
     return maps.map(Order.fromMap).toList();
   }
 
@@ -118,6 +128,101 @@ class OrderRepository {
     );
   }
 
+  /// Reconciles an Android order against Windows authority and persists
+  /// a new order graph atomically. Existing UUIDs are returned unchanged.
+  Future<OrderSyncReconciliation> reconcileFromSync(
+    Order incomingOrder,
+    List<OrderItem> incomingItems, {
+    required String customerUuid,
+  }) async {
+    final db = await _db;
+
+    return db.transaction((txn) async {
+      final rows = await txn.query('orders');
+      final existingOrders = rows.map(Order.fromMap).toList(growable: false);
+      final engine = const SyncEngine();
+
+      // UUID authority is resolved before validating any incoming attributes:
+      // an Android payload cannot change an existing Windows record.
+      final identityDecision = engine.reconcileNumberedRecord<Order>(
+        incomingRecord: incomingOrder,
+        existingRecords: existingOrders,
+        uuidOf: (record) => record.uuid,
+        numberOf: (record) => record.orderNumber,
+        withCanonicalNumber: (record, number) =>
+            record.copyWith(orderNumber: number),
+      );
+
+      if (!identityDecision.isNewRecord) {
+        final canonical = identityDecision.canonicalRecord;
+        final canonicalItems = await txn.query(
+          'order_items',
+          where: 'order_id = ?',
+          whereArgs: [canonical.id],
+          orderBy: 'id ASC',
+        );
+        final canonicalCustomer = await txn.query(
+          'customers',
+          columns: ['uuid'],
+          where: 'id = ?',
+          whereArgs: [canonical.customerId],
+          limit: 1,
+        );
+        if (canonicalCustomer.isEmpty) {
+          throw StateError('Canonical order customer is missing.');
+        }
+        return OrderSyncReconciliation(
+          order: canonical,
+          items: canonicalItems.map(OrderItem.fromMap).toList(),
+          customerUuid: canonicalCustomer.first['uuid'] as String,
+        );
+      }
+
+      final customers = await txn.query(
+        'customers',
+        columns: ['id'],
+        where: 'uuid = ?',
+        whereArgs: [customerUuid],
+        limit: 1,
+      );
+      if (customers.isEmpty) {
+        throw StateError('Order customer does not exist on Windows.');
+      }
+
+      final incoming = incomingOrder.copyWith(
+        customerId: customers.first['id'] as int,
+        syncStatus: 'synced',
+      );
+      final decision = engine.reconcileNumberedRecord<Order>(
+        incomingRecord: incoming,
+        existingRecords: existingOrders,
+        uuidOf: (record) => record.uuid,
+        numberOf: (record) => record.orderNumber,
+        withCanonicalNumber: (record, number) =>
+            record.copyWith(orderNumber: number),
+      );
+      final canonical = decision.canonicalRecord;
+      final orderId = await txn.insert(
+        'orders',
+        canonical.toMap()..remove('id'),
+      );
+      for (final item in incomingItems) {
+        await txn.insert(
+          'order_items',
+          item.copyWith(orderId: orderId).toMap()..remove('id'),
+        );
+      }
+
+      return OrderSyncReconciliation(
+        order: canonical.copyWith(id: orderId, syncStatus: 'synced'),
+        items: incomingItems
+            .map((item) => item.copyWith(orderId: orderId))
+            .toList(growable: false),
+        customerUuid: customerUuid,
+      );
+    });
+  }
+
   Future<bool> upsertFromSync(
     Order order,
     List<OrderItem> items, {
@@ -141,14 +246,6 @@ class OrderRepository {
         return false;
       }
 
-      final existingWithOrderNumber = await txn.query(
-        'orders',
-        columns: ['id', 'uuid', 'sync_status'],
-        where: 'order_number = ?',
-        whereArgs: [order.orderNumber],
-        limit: 1,
-      );
-
       var customerId = order.customerId;
       if (customerUuid != null) {
         final customers = await txn.query(
@@ -158,52 +255,47 @@ class OrderRepository {
           whereArgs: [customerUuid],
           limit: 1,
         );
+        if (customers.isEmpty) return false;
         customerId = customers.first['id'] as int;
       }
-      final map = order.copyWith(
-        customerId: customerId,
-        syncStatus: 'synced',
-      ).toMap()..remove('id');
+
+      // Windows owns canonical order numbers. A different local UUID may
+      // temporarily occupy the canonical number after offline reconciliation.
+      // Preserve pending local work and dependent financial records; retry this
+      // canonical order after those records have been synchronized.
+      final existingWithOrderNumber = await txn.query(
+        'orders',
+        columns: ['id', 'uuid', 'sync_status'],
+        where: 'order_number = ? AND uuid != ?',
+        whereArgs: [order.orderNumber, order.uuid],
+        limit: 1,
+      );
+
+      if (existingWithOrderNumber.isNotEmpty) {
+        final conflictingOrder = existingWithOrderNumber.first;
+        if (!force && conflictingOrder['sync_status'] == 'pending') {
+          return false;
+        }
+
+        final conflictingOrderId = conflictingOrder['id'] as int;
+        if (!force &&
+            await _hasPendingOrderDependencies(txn, conflictingOrderId)) {
+          return false;
+        }
+
+        // Keep this replacement atomic with the incoming order graph.
+        await _deleteOrderGraph(txn, conflictingOrderId);
+      }
+
+      final map =
+          order.copyWith(customerId: customerId, syncStatus: 'synced').toMap()
+            ..remove('id');
       late final int localOrderId;
 
       if (existing.isEmpty) {
-        // Windows is the canonical allocator for order numbers. If the
-        // canonical number is already occupied locally by a different UUID,
-        // replace that stale local graph with the Windows record.
-        if (existingWithOrderNumber.isNotEmpty) {
-          final conflictingOrder = existingWithOrderNumber.first;
-          if (!force && conflictingOrder['sync_status'] == 'pending') {
-            // Never destroy an unsynced local order. It must be pushed first
-            // so Windows can allocate its canonical order number.
-            return false;
-          }
-          final conflictingOrderId = conflictingOrder['id'] as int;
-          if (!force &&
-              await _hasPendingOrderDependencies(txn, conflictingOrderId)) {
-            // Keep pending bills/invoices attached to the stale local order.
-            // Reconciliation can retry after those records are pushed.
-            return false;
-          }
-          await _deleteOrderGraph(txn, conflictingOrderId);
-        }
         localOrderId = await txn.insert('orders', map);
       } else {
         localOrderId = existing.first['id'] as int;
-
-        if (existingWithOrderNumber.isNotEmpty &&
-            existingWithOrderNumber.first['id'] != localOrderId) {
-          final conflictingOrder = existingWithOrderNumber.first;
-          if (!force && conflictingOrder['sync_status'] == 'pending') {
-            return false;
-          }
-          final conflictingOrderId = conflictingOrder['id'] as int;
-          if (!force &&
-              await _hasPendingOrderDependencies(txn, conflictingOrderId)) {
-            return false;
-          }
-          await _deleteOrderGraph(txn, conflictingOrderId);
-        }
-
         await txn.update(
           'orders',
           map,
@@ -217,17 +309,14 @@ class OrderRepository {
         where: 'order_id = ?',
         whereArgs: [localOrderId],
       );
-
       for (final item in items) {
         final itemMap = item.copyWith(orderId: localOrderId).toMap()
           ..remove('id');
         await txn.insert('order_items', itemMap);
       }
-
       return true;
     });
   }
-
 
   Future<bool> _hasPendingOrderDependencies(
     Transaction txn,
@@ -258,31 +347,19 @@ class OrderRepository {
       where: 'bill_id IN (SELECT id FROM bills WHERE order_id = ?)',
       whereArgs: [orderId],
     );
-    await txn.delete(
-      'bills',
-      where: 'order_id = ?',
-      whereArgs: [orderId],
-    );
+    await txn.delete('bills', where: 'order_id = ?', whereArgs: [orderId]);
     await txn.delete(
       'invoice_items',
       where: 'invoice_id IN (SELECT id FROM invoices WHERE order_id = ?)',
       whereArgs: [orderId],
     );
-    await txn.delete(
-      'invoices',
-      where: 'order_id = ?',
-      whereArgs: [orderId],
-    );
+    await txn.delete('invoices', where: 'order_id = ?', whereArgs: [orderId]);
     await txn.delete(
       'order_items',
       where: 'order_id = ?',
       whereArgs: [orderId],
     );
-    await txn.delete(
-      'orders',
-      where: 'id = ?',
-      whereArgs: [orderId],
-    );
+    await txn.delete('orders', where: 'id = ?', whereArgs: [orderId]);
   }
 
   Future<int> updateOrderNumberAndMarkSynced(
@@ -292,10 +369,7 @@ class OrderRepository {
     final db = await _db;
     return db.update(
       'orders',
-      {
-        'order_number': orderNumber,
-        'sync_status': 'synced',
-      },
+      {'order_number': orderNumber, 'sync_status': 'synced'},
       where: 'uuid = ?',
       whereArgs: [uuid],
     );

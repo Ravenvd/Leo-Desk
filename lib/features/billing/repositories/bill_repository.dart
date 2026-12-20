@@ -3,8 +3,16 @@ import 'dart:io';
 import 'package:sqflite/sqflite.dart';
 
 import '../../../core/database/app_database.dart';
+import '../../../core/sync/sync_engine.dart';
 import '../models/bill.dart';
 import '../models/bill_item.dart';
+
+class BillSyncReconciliation {
+  final Bill bill;
+  final List<BillItem> items;
+
+  const BillSyncReconciliation({required this.bill, required this.items});
+}
 
 class BillRepository {
   final Database? database;
@@ -13,7 +21,7 @@ class BillRepository {
   /// Windows assigns canonical bill numbers. Android retains a UUID placeholder
   /// until the Windows host returns the canonical record in the next pull.
   BillRepository({this.database, bool? isNumberAuthority})
-      : isNumberAuthority = isNumberAuthority ?? Platform.isWindows;
+    : isNumberAuthority = isNumberAuthority ?? Platform.isWindows;
 
   Future<Database> get _db async {
     return database ?? await AppDatabase.database;
@@ -39,9 +47,6 @@ class BillRepository {
     }
 
     final db = await _db;
-
-    // Resolve the customer's uuid so the bill stays linked to the
-    // customer across devices (local integer ids differ per device).
     var customerUuid = bill.customerUuid;
     if (customerUuid == null) {
       final customers = await db.query(
@@ -72,7 +77,6 @@ class BillRepository {
           whereArgs: [billId],
         );
       }
-
       for (final item in items) {
         await txn.insert(
           'bill_items',
@@ -81,18 +85,153 @@ class BillRepository {
             ..['bill_id'] = billId,
         );
       }
-
       return billId;
     });
   }
 
-  /// Inserts or reconciles a bill received from sync.
-  ///
-  /// A bill UUID identifies the same bill across devices. When two different
-  /// synced bills claim the same order, the earliest creation timestamp wins;
-  /// UUID order is the deterministic tie-breaker. Pending local bills are
-  /// protected until their push is resolved. Returns false when reconciliation
-  /// must be deferred or the incoming bill loses.
+  /// Reconciles a pushed bill on Windows and returns the complete canonical
+  /// graph. UUID wins over incoming fields; distinct bill-number collisions
+  /// are resolved by SyncEngine.
+  Future<BillSyncReconciliation> reconcileFromSync(
+    Bill incomingBill,
+    List<BillItem> incomingItems,
+  ) async {
+    final db = await _db;
+
+    return db.transaction((txn) async {
+      if (incomingItems.isEmpty) {
+        throw StateError('A bill must contain at least one item.');
+      }
+
+      final customerUuid = incomingBill.customerUuid;
+      if (customerUuid == null || customerUuid.trim().isEmpty) {
+        throw StateError('Bill customer UUID is required.');
+      }
+
+      final customers = await txn.query(
+        'customers',
+        columns: ['id'],
+        where: 'uuid = ?',
+        whereArgs: [customerUuid],
+        limit: 1,
+      );
+      if (customers.isEmpty) {
+        throw StateError('Bill customer does not exist on Windows.');
+      }
+
+      int? orderId;
+      if (incomingBill.orderUuid != null) {
+        final orders = await txn.query(
+          'orders',
+          columns: ['id'],
+          where: 'uuid = ?',
+          whereArgs: [incomingBill.orderUuid],
+          limit: 1,
+        );
+        if (orders.isEmpty) {
+          throw StateError('Bill order does not exist on Windows.');
+        }
+        orderId = orders.first['id'] as int;
+      }
+
+      var existingRows = await txn.query('bills');
+      var existingBills = existingRows
+          .map(Bill.fromMap)
+          .toList(growable: false);
+      final engine = const SyncEngine();
+
+      final existingIdentity = engine.reconcileNumberedRecord<Bill>(
+        incomingRecord: incomingBill,
+        existingRecords: existingBills,
+        uuidOf: (record) => record.uuid,
+        numberOf: (record) => record.billNumber,
+        withCanonicalNumber: (record, number) =>
+            record.copyWith(billNumber: number),
+      );
+
+      // An existing UUID is already canonical. Do not replace its graph with
+      // a possibly stale copy from another device.
+      if (!existingIdentity.isNewRecord) {
+        final canonical = existingIdentity.canonicalRecord;
+        final itemRows = await txn.query(
+          'bill_items',
+          where: 'bill_id = ?',
+          whereArgs: [canonical.id],
+          orderBy: 'id ASC',
+        );
+        return BillSyncReconciliation(
+          bill: canonical,
+          items: itemRows.map(BillItem.fromMap).toList(growable: false),
+        );
+      }
+
+      // Different UUIDs claiming the same order use the same deterministic
+      // creation-time/UUID priority on every device.
+      if (incomingBill.orderUuid != null) {
+        final orderOwners = await txn.query(
+          'bills',
+          where: 'order_uuid = ? AND uuid != ?',
+          whereArgs: [incomingBill.orderUuid, incomingBill.uuid],
+        );
+        for (final ownerMap in orderOwners) {
+          final owner = Bill.fromMap(ownerMap);
+          if (_compareBillPriority(incomingBill, owner) >= 0) {
+            throw StateError(
+              'A higher-priority bill already exists for this order.',
+            );
+          }
+          final ownerId = owner.id;
+          await txn.delete(
+            'bill_items',
+            where: 'bill_id = ?',
+            whereArgs: [ownerId],
+          );
+          await txn.delete('bills', where: 'id = ?', whereArgs: [ownerId]);
+        }
+      }
+
+      existingRows = await txn.query('bills');
+      existingBills = existingRows.map(Bill.fromMap).toList(growable: false);
+      final incoming = incomingBill.copyWith(
+        customerId: customers.first['id'] as int,
+        orderId: orderId,
+        syncStatus: 'synced',
+      );
+      final decision = engine.reconcileNumberedRecord<Bill>(
+        incomingRecord: incoming,
+        existingRecords: existingBills,
+        uuidOf: (record) => record.uuid,
+        numberOf: (record) => record.billNumber,
+        withCanonicalNumber: (record, number) =>
+            record.copyWith(billNumber: number),
+      );
+      final canonical = decision.canonicalRecord;
+      final billId = await txn.insert('bills', canonical.toMap()..remove('id'));
+
+      for (final item in incomingItems) {
+        await txn.insert(
+          'bill_items',
+          item.toMap()
+            ..remove('id')
+            ..['bill_id'] = billId,
+        );
+      }
+
+      final canonicalItems = await txn.query(
+        'bill_items',
+        where: 'bill_id = ?',
+        whereArgs: [billId],
+        orderBy: 'id ASC',
+      );
+      return BillSyncReconciliation(
+        bill: canonical.copyWith(id: billId, syncStatus: 'synced'),
+        items: canonicalItems.map(BillItem.fromMap).toList(growable: false),
+      );
+    });
+  }
+
+  /// Applies a Windows canonical bill locally without overwriting a pending
+  /// copy of the same UUID or silently losing an unrelated bill-number owner.
   Future<bool> upsertFromSync(
     Bill bill,
     List<BillItem> items, {
@@ -100,70 +239,8 @@ class BillRepository {
   }) async {
     final db = await _db;
 
-    final existingByUuid = await db.query(
-      'bills',
-      where: 'uuid = ?',
-      whereArgs: [bill.uuid],
-      limit: 1,
-    );
-
-    // A pending copy with the same UUID is the same bill, not a competing
-    // bill. Keep local edits until they have been pushed successfully.
-    if (!force &&
-        existingByUuid.isNotEmpty &&
-        existingByUuid.first['sync_status'] == 'pending') {
-      return false;
-    }
-
-    // Resolve local foreign keys before attempting to apply the incoming bill.
-    int customerId;
-    if (bill.customerUuid != null) {
-      final customers = await db.query(
-        'customers',
-        columns: ['id'],
-        where: 'uuid = ?',
-        whereArgs: [bill.customerUuid],
-        limit: 1,
-      );
-      if (customers.isEmpty) return false;
-      customerId = customers.first['id'] as int;
-    } else {
-      return false;
-    }
-
-    int? orderId;
-    if (bill.orderUuid != null) {
-      final orders = await db.query(
-        'orders',
-        columns: ['id'],
-        where: 'uuid = ?',
-        whereArgs: [bill.orderUuid],
-        limit: 1,
-      );
-      if (orders.isEmpty) return false;
-      orderId = orders.first['id'] as int;
-    }
-
-    // Windows ignores a client-proposed bill number. Existing UUIDs retain
-    // their assigned number; new UUIDs receive a number from the Windows row ID.
-    final reconciledBill = isNumberAuthority
-        ? bill.copyWith(
-            billNumber: existingByUuid.isEmpty
-                ? 'PENDING-${bill.uuid}'
-                : existingByUuid.first['bill_number'] as String,
-          )
-        : bill;
-    final map = reconciledBill
-        .copyWith(
-          syncStatus: 'synced',
-          customerId: customerId,
-          orderId: orderId,
-        )
-        .toMap()
-      ..remove('id');
-
     return db.transaction((txn) async {
-      final sameUuid = await txn.query(
+      final existing = await txn.query(
         'bills',
         where: 'uuid = ?',
         whereArgs: [bill.uuid],
@@ -171,14 +248,34 @@ class BillRepository {
       );
 
       if (!force &&
-          sameUuid.isNotEmpty &&
-          sameUuid.first['sync_status'] == 'pending') {
+          existing.isNotEmpty &&
+          existing.first['sync_status'] == 'pending') {
         return false;
       }
+      if (bill.customerUuid == null) return false;
 
-      // A legacy or independently-created bill can have a different UUID but
-      // claim the same order. Resolve that conflict by creation time, never by
-      // which device happens to sync first or by sync_status.
+      final customers = await txn.query(
+        'customers',
+        columns: ['id'],
+        where: 'uuid = ?',
+        whereArgs: [bill.customerUuid],
+        limit: 1,
+      );
+      if (customers.isEmpty) return false;
+
+      int? orderId;
+      if (bill.orderUuid != null) {
+        final orders = await txn.query(
+          'orders',
+          columns: ['id'],
+          where: 'uuid = ?',
+          whereArgs: [bill.orderUuid],
+          limit: 1,
+        );
+        if (orders.isEmpty) return false;
+        orderId = orders.first['id'] as int;
+      }
+
       final orderConflicts = bill.orderUuid == null
           ? <Map<String, Object?>>[]
           : await txn.query(
@@ -189,24 +286,14 @@ class BillRepository {
 
       for (final conflictMap in orderConflicts) {
         final conflict = Bill.fromMap(conflictMap);
-        // Different UUIDs claiming the same order are resolved by the
-        // established creation-time/UUID priority, even if the local copy is
-        // pending. A pending copy with the same UUID is still protected above.
         if (_compareBillPriority(bill, conflict) >= 0) {
-          // ignore: avoid_print
-          print(
-            'Bill sync conflict: keeping ${conflict.uuid} '
-            '(${conflict.createdAt.toIso8601String()}) over '
-            '${bill.uuid} (${bill.createdAt.toIso8601String()}) '
-            'for order ${bill.orderUuid}.',
-          );
           return false;
         }
       }
 
-      // bill_number is also globally unique. Never delete a bill belonging to
-      // another order just to make room for an incoming number.
-      final billNumberOwners = isNumberAuthority
+      // A Windows host assigns its own number. On a client, retain the
+      // canonical number supplied by Windows and protect unrelated owners.
+      final numberOwners = isNumberAuthority
           ? <Map<String, Object?>>[]
           : await txn.query(
               'bills',
@@ -214,22 +301,20 @@ class BillRepository {
               where: 'bill_number = ? AND uuid != ?',
               whereArgs: [bill.billNumber, bill.uuid],
             );
-      final conflictIds = orderConflicts
+
+      final orderConflictIds = orderConflicts
           .map((row) => row['id'] as int)
           .toSet();
-      final unrelatedNumberOwners = billNumberOwners
-          .where((owner) => !conflictIds.contains(owner['id'] as int))
+      final unrelatedNumberOwners = numberOwners
+          .where((owner) => !orderConflictIds.contains(owner['id'] as int))
           .toList();
+
       if (unrelatedNumberOwners.any(
         (owner) => !force && owner['sync_status'] == 'pending',
       )) {
-        // Never evict an unsynced bill just to free a canonical number.
         return false;
       }
 
-      // A synced local record may still carry a legacy/client-generated
-      // number that collides with Windows. Keep the record, but free the
-      // canonical number so its own Windows copy can reconcile later.
       for (final owner in unrelatedNumberOwners) {
         await txn.update(
           'bills',
@@ -239,8 +324,6 @@ class BillRepository {
         );
       }
 
-      // Remove losing copies and their items in the same transaction. The
-      // incoming bill then retains its own UUID and bill number as the winner.
       for (final conflictMap in orderConflicts) {
         final conflictId = conflictMap['id'] as int;
         await txn.delete(
@@ -251,8 +334,26 @@ class BillRepository {
         await txn.delete('bills', where: 'id = ?', whereArgs: [conflictId]);
       }
 
-      int billId;
-      if (sameUuid.isEmpty) {
+      final existingId = existing.isEmpty ? null : existing.first['id'] as int;
+      final existingNumber = existing.isEmpty
+          ? null
+          : existing.first['bill_number'] as String;
+
+      final reconciledBill = isNumberAuthority
+          ? bill.copyWith(billNumber: existingNumber ?? 'PENDING-${bill.uuid}')
+          : bill;
+      final map =
+          reconciledBill
+              .copyWith(
+                syncStatus: 'synced',
+                customerId: customers.first['id'] as int,
+                orderId: orderId,
+              )
+              .toMap()
+            ..remove('id');
+
+      late final int billId;
+      if (existingId == null) {
         billId = await txn.insert('bills', map);
         if (isNumberAuthority) {
           await txn.update(
@@ -263,7 +364,7 @@ class BillRepository {
           );
         }
       } else {
-        billId = sameUuid.first['id'] as int;
+        billId = existingId;
         await txn.update('bills', map, where: 'id = ?', whereArgs: [billId]);
         await txn.delete(
           'bill_items',
@@ -280,13 +381,13 @@ class BillRepository {
             ..['bill_id'] = billId,
         );
       }
-
       return true;
     });
   }
 
   String _formatBillNumber(DateTime billDate, int id) {
-    final date = '${billDate.year}'
+    final date =
+        '${billDate.year}'
         '${billDate.month.toString().padLeft(2, '0')}'
         '${billDate.day.toString().padLeft(2, '0')}';
     return 'BILL-$date-${id.toString().padLeft(6, '0')}';
@@ -302,18 +403,14 @@ class BillRepository {
 
   Future<List<Bill>> getPending() async {
     final db = await _db;
-
     final maps = await db.query(
       'bills',
       where: 'sync_status = ?',
       whereArgs: ['pending'],
     );
-
     return maps.map(Bill.fromMap).toList();
   }
 
-  /// Removes every bill and bill item. Used by pull-and-replace before
-  /// applying the server's dataset.
   Future<void> deleteAll() async {
     final db = await _db;
     await db.transaction((txn) async {
@@ -324,7 +421,6 @@ class BillRepository {
 
   Future<int> markSynced(String uuid) async {
     final db = await _db;
-
     return db.update(
       'bills',
       {'sync_status': 'synced'},
@@ -335,50 +431,41 @@ class BillRepository {
 
   Future<Bill?> getById(int id) async {
     final db = await _db;
-
     final maps = await db.query(
       'bills',
       where: 'id = ?',
       whereArgs: [id],
       limit: 1,
     );
-
     if (maps.isEmpty) return null;
-
     return Bill.fromMap(maps.first);
   }
 
   Future<List<BillItem>> getItems(int billId) async {
     final db = await _db;
-
     final maps = await db.query(
       'bill_items',
       where: 'bill_id = ?',
       whereArgs: [billId],
       orderBy: 'id ASC',
     );
-
     return maps.map(BillItem.fromMap).toList();
   }
 
   Future<List<Bill>> getForCustomer(int customerId) async {
     final db = await _db;
-
     final maps = await db.query(
       'bills',
       where: 'customer_id = ?',
       whereArgs: [customerId],
       orderBy: 'bill_date DESC, id DESC',
     );
-
     return maps.map(Bill.fromMap).toList();
   }
 
   Future<List<Bill>> getAll() async {
     final db = await _db;
-
     final maps = await db.query('bills', orderBy: 'bill_date DESC, id DESC');
-
     return maps.map(Bill.fromMap).toList();
   }
 }

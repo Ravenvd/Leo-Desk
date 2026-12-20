@@ -73,6 +73,7 @@ class SyncBill {
     final billMap = bill.toMap()
       ..remove('id')
       ..remove('customer_id')
+      ..remove('order_id')
       ..remove('sync_status');
     return {
       ...billMap,
@@ -236,12 +237,27 @@ class SyncClient {
     return decoded.map((item) => Asset.fromMap(Map<String, Object?>.from(item as Map))).toList();
   }
 
-  Future<bool> sendAsset(Asset asset) async {
-    if (asset.syncStatus == Asset.syncStatusDeletedPending) {
-      return _postJson('/api/assets/delete', {'uuid': asset.uuid}, asset.uuid);
+  Future<Map<String, Object?>?> sendAsset(Asset asset) async {
+    if (asset.syncStatus == Asset.syncStatusDeletedPending) return null;
+    final map = asset.toMap()
+      ..remove('id')
+      ..remove('sync_status');
+    final data = await _postJsonResponse('/api/assets', map);
+    if (data == null ||
+        data['status'] != 'ok' ||
+        data['uuid'] != asset.uuid ||
+        data['canonical_asset'] is! Map) {
+      return null;
     }
-    final map = asset.toMap()..remove('id')..remove('sync_status');
-    return _postJson('/api/assets', map, asset.uuid);
+    final canonical = Map<String, Object?>.from(
+      data['canonical_asset'] as Map,
+    );
+    if (canonical['uuid'] != asset.uuid) return null;
+    return canonical;
+  }
+
+  Future<bool> sendAssetDeletion(String uuid) {
+    return _postJson('/api/assets/delete', {'uuid': uuid}, uuid);
   }
 
   Future<List<Map<String, Object?>>> fetchInventoryRecords() async {
@@ -268,6 +284,45 @@ class SyncClient {
     return decoded.map((item) => Map<String, Object?>.from(item as Map)).toList();
   }
 
+  Future<Map<String, Object?>?> sendStaffRecordCanonical(
+    String table,
+    Map<String, Object?> record,
+  ) async {
+    final paths = {
+      'staff_attendance': (
+        path: '/api/staff/attendance',
+        responseKey: 'canonical_attendance',
+      ),
+      'staff_payments': (
+        path: '/api/staff/payments',
+        responseKey: 'canonical_payment',
+      ),
+    };
+    final endpoint = paths[table];
+    final uuid = record['uuid'];
+    if (endpoint == null || uuid is! String || uuid.isEmpty) return null;
+
+    final payload = Map<String, Object?>.from(record)
+      ..remove('id')
+      ..remove('sync_status');
+    final data = await _postJsonResponse(endpoint.path, payload);
+    if (data == null || data['status'] != 'ok') return null;
+    if (table == 'staff_attendance' && data['requested_uuid'] != uuid) {
+      return null;
+    }
+    if (table == 'staff_payments' && data['uuid'] != uuid) {
+      return null;
+    }
+
+    final canonical = data[endpoint.responseKey];
+    if (canonical is! Map) return null;
+    final result = Map<String, Object?>.from(canonical);
+    final canonicalUuid = result['uuid'];
+    if (canonicalUuid is! String || canonicalUuid.isEmpty) return null;
+    if (table == 'staff_payments' && canonicalUuid != uuid) return null;
+    return result;
+  }
+
   Future<bool> sendStaffRecord(String table, Map<String, Object?> record) async {
     final paths = {
       'staff': '/api/staff',
@@ -286,6 +341,27 @@ class SyncClient {
       payload.remove('staff_id');
     }
     return _postJson(path, payload, uuid);
+  }
+
+  Future<Map<String, Object?>?> sendStaffProfileCanonical(
+    Map<String, Object?> record,
+  ) async {
+    final uuid = record['uuid'];
+    if (uuid is! String || uuid.isEmpty) return null;
+
+    final payload = Map<String, Object?>.from(record)
+      ..remove('id')
+      ..remove('sync_status');
+    final data = await _postJsonResponse('/api/staff', payload);
+    if (data == null || data['status'] != 'ok' || data['uuid'] != uuid) {
+      return null;
+    }
+
+    final canonical = data['canonical_staff'];
+    if (canonical is! Map) return null;
+    final result = Map<String, Object?>.from(canonical);
+    if (result['uuid'] != uuid) return null;
+    return result;
   }
 
   Future<List<Customer>> fetchCustomers() async {
@@ -332,11 +408,28 @@ class SyncClient {
     );
   }
 
-  Future<bool> sendCustomer(Customer customer) async {
+  Future<Map<String, Object?>?> sendCustomerCanonical(
+    Customer customer,
+  ) async {
     final map = customer.toMap()
       ..remove('id')
       ..remove('sync_status');
-    return _postJson('/api/customers', map, customer.uuid);
+    final data = await _postJsonResponse('/api/customers', map);
+    if (data == null ||
+        data['status'] != 'ok' ||
+        data['uuid'] != customer.uuid ||
+        data['canonical_customer'] is! Map) {
+      return null;
+    }
+    final canonical = Map<String, Object?>.from(
+      data['canonical_customer'] as Map,
+    );
+    if (canonical['uuid'] != customer.uuid) return null;
+    return canonical;
+  }
+
+  Future<bool> sendCustomer(Customer customer) async {
+    return await sendCustomerCanonical(customer) != null;
   }
 
   Future<List<SyncInvoice>> fetchInvoices({
@@ -370,8 +463,19 @@ class SyncClient {
     return invoices;
   }
 
-  Future<bool> sendInvoice(SyncInvoice invoice) async {
-    return _postJson('/api/invoices', invoice.toMap(), invoice.invoice.uuid);
+  Future<Map<String, Object?>?> sendInvoice(SyncInvoice invoice) async {
+    final data = await _postJsonResponse('/api/invoices', invoice.toMap());
+    if (data == null ||
+        data['status'] != 'ok' ||
+        data['uuid'] != invoice.invoice.uuid ||
+        data['canonical_invoice'] is! Map) {
+      return null;
+    }
+    final canonical = Map<String, Object?>.from(
+      data['canonical_invoice'] as Map,
+    );
+    if (canonical['uuid'] != invoice.invoice.uuid) return null;
+    return canonical;
   }
 
   Future<List<SyncBill>> fetchBills() async {
@@ -386,8 +490,19 @@ class SyncClient {
         .toList();
   }
 
-  Future<bool> sendBill(SyncBill bill) async {
-    return _postJson('/api/bills', bill.toMap(), bill.bill.uuid);
+  Future<Map<String, Object?>?> sendBill(SyncBill bill) async {
+    final data = await _postJsonResponse('/api/bills', bill.toMap());
+    if (data == null ||
+        data['status'] != 'ok' ||
+        data['uuid'] != bill.bill.uuid ||
+        data['canonical_bill'] is! Map) {
+      return null;
+    }
+    final canonical = Map<String, Object?>.from(
+      data['canonical_bill'] as Map,
+    );
+    if (canonical['uuid'] != bill.bill.uuid) return null;
+    return canonical;
   }
 
   Future<List<SyncOrder>> fetchOrders({
@@ -414,15 +529,22 @@ class SyncClient {
     return orders;
   }
 
-  Future<String?> sendOrder(SyncOrder order) async {
+  Future<Map<String, Object?>?> sendOrder(SyncOrder order) async {
     final data = await _postJsonResponse(
       '/api/orders',
       order.toMap(),
     );
-    if (data == null || data['status'] != 'ok' || data['uuid'] != order.order.uuid) {
+    if (data == null ||
+        data['status'] != 'ok' ||
+        data['uuid'] != order.order.uuid ||
+        data['canonical_order'] is! Map) {
       return null;
     }
-    return data['order_number'] as String?;
+    final canonical = Map<String, Object?>.from(
+      data['canonical_order'] as Map,
+    );
+    if (canonical['uuid'] != order.order.uuid) return null;
+    return canonical;
   }
 
   Future<List<Expense>> fetchExpenses() async {

@@ -27,6 +27,7 @@ import 'package:leo_desk/features/orders/models/order.dart';
 import 'package:leo_desk/features/orders/models/order_item.dart';
 import 'package:leo_desk/features/orders/repositories/order_item_repository.dart';
 import 'package:leo_desk/features/orders/repositories/order_repository.dart';
+import 'package:leo_desk/features/staff/models/staff.dart';
 import 'package:leo_desk/features/staff/repositories/staff_repository.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -76,6 +77,7 @@ void main() {
     required int customerId,
     required String customerUuid,
     String syncStatus = 'pending',
+    String invoiceNumber = 'INV-000001',
   }) {
     final now = DateTime.utc(2026, 1, 1);
     return Invoice(
@@ -85,7 +87,7 @@ void main() {
       orderUuid: orderUuid,
       customerId: customerId,
       customerUuid: customerUuid,
-      invoiceNumber: 'INV-000001',
+      invoiceNumber: invoiceNumber,
       invoiceDate: now,
       subtotalPaise: 100000,
       totalPaise: 100000,
@@ -200,8 +202,9 @@ void main() {
   }
 
   setUp(() async {
-    testDirectory =
-        await Directory.systemTemp.createTemp('leo_desk_sync_test_');
+    testDirectory = await Directory.systemTemp.createTemp(
+      'leo_desk_sync_test_',
+    );
 
     serverDatabase = await AppDatabase.openTestDatabase(
       path: '${testDirectory.path}${Platform.pathSeparator}server.db',
@@ -213,11 +216,20 @@ void main() {
 
     server = SyncServer(
       customerRepository: CustomerRepository(database: serverDatabase),
-      billRepository: BillRepository(database: serverDatabase, isNumberAuthority: true),
-      invoiceRepository: InvoiceRepository(database: serverDatabase, isNumberAuthority: true),
+      billRepository: BillRepository(
+        database: serverDatabase,
+        isNumberAuthority: true,
+      ),
+      invoiceRepository: InvoiceRepository(
+        database: serverDatabase,
+        isNumberAuthority: true,
+      ),
       expenseRepository: ExpenseRepository(database: serverDatabase),
       orderRepository: OrderRepository(database: serverDatabase),
-      assetRepository: AssetRepository(database: serverDatabase, isNumberAuthority: true),
+      assetRepository: AssetRepository(
+        database: serverDatabase,
+        isNumberAuthority: true,
+      ),
       maintenanceRepository: MaintenanceRepository(database: serverDatabase),
       consumableRepository: ConsumableRepository(database: serverDatabase),
       staffRepository: StaffRepository(database: serverDatabase),
@@ -241,11 +253,20 @@ void main() {
         token: SyncConfig.defaultToken,
       ),
       customerRepository: CustomerRepository(database: clientDatabase),
-      billRepository: BillRepository(database: clientDatabase, isNumberAuthority: false),
-      invoiceRepository: InvoiceRepository(database: clientDatabase, isNumberAuthority: false),
+      billRepository: BillRepository(
+        database: clientDatabase,
+        isNumberAuthority: false,
+      ),
+      invoiceRepository: InvoiceRepository(
+        database: clientDatabase,
+        isNumberAuthority: false,
+      ),
       expenseRepository: ExpenseRepository(database: clientDatabase),
       orderRepository: OrderRepository(database: clientDatabase),
-      assetRepository: AssetRepository(database: clientDatabase, isNumberAuthority: false),
+      assetRepository: AssetRepository(
+        database: clientDatabase,
+        isNumberAuthority: false,
+      ),
       maintenanceRepository: MaintenanceRepository(database: clientDatabase),
       consumableRepository: ConsumableRepository(database: clientDatabase),
       staffRepository: StaffRepository(database: clientDatabase),
@@ -260,6 +281,164 @@ void main() {
           RealHttpOverrides().createHttpClient(context),
     );
   }
+
+  test('Windows staff profile wins over an Android pending edit', () async {
+    final now = DateTime.utc(2026, 11, 1);
+    final windowsStaff = StaffMember(
+      uuid: 'staff-manager-canonical',
+      syncStatus: StaffMember.syncStatusPending,
+      name: 'Windows Staff',
+      role: 'Supervisor',
+      joinedOn: now,
+      createdAt: now,
+      updatedAt: now,
+    );
+    await serverDatabase.insert('staff', windowsStaff.toMap()..remove('id'));
+
+    final androidStaff = StaffMember(
+      uuid: windowsStaff.uuid,
+      syncStatus: StaffMember.syncStatusPending,
+      name: 'Android Edit',
+      role: 'Operator',
+      joinedOn: now,
+      createdAt: now,
+      updatedAt: now,
+    );
+    await StaffRepository(database: clientDatabase).insertStaff(androidStaff);
+
+    final result = await syncWithRealHttpClient();
+    final saved = await StaffRepository(database: clientDatabase)
+        .getStaffByUuid(windowsStaff.uuid);
+
+    expect(result.connected, isTrue);
+    expect(result.staffRecordsPushed, 1);
+    expect(saved, isNotNull);
+    expect(saved!.name, 'Windows Staff');
+    expect(saved.role, 'Supervisor');
+    expect(saved.syncStatus, StaffMember.syncStatusSynced);
+  });
+
+  test('Windows attendance and payroll records remain canonical over Android conflicts', () async {
+    final now = DateTime.utc(2026, 11, 7);
+    final serverStaffRepository = StaffRepository(database: serverDatabase);
+    final clientStaffRepository = StaffRepository(database: clientDatabase);
+    await clientStaffRepository.insertStaff(
+      StaffMember(
+        uuid: 'client-only-staff-id-offset',
+        syncStatus: StaffMember.syncStatusSynced,
+        name: 'Local-only staff',
+        joinedOn: now,
+        createdAt: now,
+        updatedAt: now,
+      ),
+    );
+    final windowsStaff = StaffMember(
+      uuid: 'staff-attendance-payment-roundtrip',
+      name: 'Windows Staff',
+      role: 'Supervisor',
+      joinedOn: now,
+      createdAt: now,
+      updatedAt: now,
+    );
+    final windowsStaffId = await serverStaffRepository.insertStaff(
+      windowsStaff,
+    );
+    final androidStaff = StaffMember(
+      uuid: windowsStaff.uuid,
+      name: 'Android Staff Edit',
+      role: 'Operator',
+      joinedOn: now,
+      createdAt: now,
+      updatedAt: now,
+    );
+    final androidStaffId = await clientStaffRepository.insertStaff(
+      androidStaff,
+    );
+
+    final windowsAttendance = StaffAttendance(
+      uuid: 'attendance-windows-roundtrip',
+      staffId: windowsStaffId,
+      staffUuid: windowsStaff.uuid,
+      attendanceDate: now,
+      status: StaffAttendance.fullDay,
+      notes: 'Windows attendance',
+      createdAt: now,
+      updatedAt: now,
+    );
+    await serverDatabase.insert(
+      'staff_attendance',
+      windowsAttendance.toMap()..remove('id'),
+    );
+    final androidAttendance = StaffAttendance(
+      uuid: 'attendance-android-roundtrip',
+      staffId: androidStaffId,
+      staffUuid: windowsStaff.uuid,
+      attendanceDate: now,
+      status: StaffAttendance.absent,
+      notes: 'Android duplicate date',
+      createdAt: now,
+      updatedAt: now,
+    );
+    await clientDatabase.insert(
+      'staff_attendance',
+      androidAttendance.toMap()..remove('id'),
+    );
+
+    final windowsPayment = StaffPayment(
+      uuid: 'payment-windows-roundtrip',
+      staffId: windowsStaffId,
+      staffUuid: windowsStaff.uuid,
+      periodStart: DateTime.utc(2026, 11, 1),
+      periodEnd: DateTime.utc(2026, 11, 30),
+      paymentDate: now,
+      amountPaise: 225000,
+      notes: 'Windows payroll',
+      createdAt: now,
+      updatedAt: now,
+    );
+    await serverDatabase.insert(
+      'staff_payments',
+      windowsPayment.toMap()..remove('id'),
+    );
+    final androidPayment = StaffPayment(
+      uuid: windowsPayment.uuid,
+      staffId: androidStaffId,
+      staffUuid: windowsStaff.uuid,
+      periodStart: DateTime.utc(2026, 11, 1),
+      periodEnd: DateTime.utc(2026, 11, 30),
+      paymentDate: now,
+      amountPaise: 1,
+      notes: 'Android payroll edit',
+      createdAt: now,
+      updatedAt: now,
+    );
+    await clientDatabase.insert(
+      'staff_payments',
+      androidPayment.toMap()..remove('id'),
+    );
+
+    final result = await syncWithRealHttpClient();
+
+    final localStaff = await clientStaffRepository.getStaffByUuid(
+      windowsStaff.uuid,
+    );
+    final localAttendance = await clientStaffRepository
+        .getAllAttendanceForSync();
+    final localPayments = await clientStaffRepository.getAllPaymentsForSync();
+
+    expect(result.connected, isTrue);
+    expect(result.staffRecordsPushed, 3);
+    expect(localStaff!.name, 'Windows Staff');
+    expect(localAttendance, hasLength(1));
+    expect(localAttendance.single['uuid'], windowsAttendance.uuid);
+    expect(localAttendance.single['status'], StaffAttendance.fullDay);
+    expect(localAttendance.single['notes'], 'Windows attendance');
+    expect(localPayments, hasLength(1));
+    expect(localPayments.single['uuid'], windowsPayment.uuid);
+    expect(localPayments.single['amount_paise'], 225000);
+    expect(localPayments.single['notes'], 'Windows payroll');
+    expect(localPayments.single['sync_status'], StaffPayment.syncStatusSynced);
+  });
 
   test('successful customer push marks client customer as synced', () async {
     final clientRepository = CustomerRepository(database: clientDatabase);
@@ -319,58 +498,101 @@ void main() {
     expect(localCustomers.single.syncStatus, 'synced');
   });
 
-  test('Android customer syncs to Windows and later receives Windows changes',
-      () async {
+  test('Windows customer fields win over a same-UUID Android edit', () async {
     final clientRepository = CustomerRepository(database: clientDatabase);
     final serverRepository = CustomerRepository(database: serverDatabase);
 
-    final customer = makeCustomer(
-      uuid: 'android-authority',
-      name: 'Android Customer',
+    final windowsCustomer = makeCustomer(
+      uuid: 'shared-customer-authority',
+      name: 'Windows canonical customer',
+      syncStatus: 'synced',
     );
+    await serverRepository.insert(windowsCustomer);
+    await serverRepository.markSynced(windowsCustomer.uuid);
 
-    await clientRepository.insert(customer);
-
-    final firstResult = await syncWithRealHttpClient();
-
-    expect(firstResult.connected, isTrue);
-    expect(firstResult.customersPushed, 1);
-
-    final serverCustomers = await serverRepository.getAll();
-    expect(serverCustomers, hasLength(1));
-    expect(serverCustomers.single.name, 'Android Customer');
-    expect(serverCustomers.single.syncStatus, 'synced');
-
-    final serverCustomer = serverCustomers.single;
-    await serverRepository.update(
-      serverCustomer.copyWith(name: 'Windows Authoritative Customer'),
+    final androidEdit = makeCustomer(
+      uuid: windowsCustomer.uuid,
+      name: 'Android conflicting edit',
     );
+    await clientRepository.insert(androidEdit);
 
-    final secondResult = await syncWithRealHttpClient();
+    final result = await syncWithRealHttpClient();
 
-    expect(secondResult.connected, isTrue);
-    expect(secondResult.customersPushed, 0);
-    expect(secondResult.customersPulled, 1);
+    expect(result.connected, isTrue);
+    expect(result.customersPushed, 1);
 
-    final localCustomers = await clientRepository.getAll();
-
-    expect(localCustomers, hasLength(1));
-    expect(localCustomers.single.uuid, customer.uuid);
-    expect(localCustomers.single.name, 'Windows Authoritative Customer');
-    expect(localCustomers.single.syncStatus, 'synced');
-
-    final finalServerCustomers = await serverRepository.getAll();
-    expect(finalServerCustomers.single.name, 'Windows Authoritative Customer');
-    // The pull acknowledgement marks the Windows copy as synced after the
-    // Android client successfully applies it.
-    expect(finalServerCustomers.single.syncStatus, 'synced');
+    final local = (await clientRepository.getAll()).single;
+    final canonical = (await serverRepository.getAll()).single;
+    expect(local.uuid, windowsCustomer.uuid);
+    expect(local.name, 'Windows canonical customer');
+    expect(local.syncStatus, 'synced');
+    expect(canonical.name, 'Windows canonical customer');
+    expect(canonical.syncStatus, 'synced');
   });
+
+  test(
+    'Android customer syncs to Windows and later receives Windows changes',
+    () async {
+      final clientRepository = CustomerRepository(database: clientDatabase);
+      final serverRepository = CustomerRepository(database: serverDatabase);
+
+      final customer = makeCustomer(
+        uuid: 'android-authority',
+        name: 'Android Customer',
+      );
+
+      await clientRepository.insert(customer);
+
+      final firstResult = await syncWithRealHttpClient();
+
+      expect(firstResult.connected, isTrue);
+      expect(firstResult.customersPushed, 1);
+
+      final serverCustomers = await serverRepository.getAll();
+      expect(serverCustomers, hasLength(1));
+      expect(serverCustomers.single.name, 'Android Customer');
+      expect(serverCustomers.single.syncStatus, 'synced');
+
+      final serverCustomer = serverCustomers.single;
+      await serverRepository.update(
+        serverCustomer.copyWith(name: 'Windows Authoritative Customer'),
+      );
+
+      final secondResult = await syncWithRealHttpClient();
+
+      expect(secondResult.connected, isTrue);
+      expect(secondResult.customersPushed, 0);
+      expect(secondResult.customersPulled, 1);
+
+      final localCustomers = await clientRepository.getAll();
+
+      expect(localCustomers, hasLength(1));
+      expect(localCustomers.single.uuid, customer.uuid);
+      expect(localCustomers.single.name, 'Windows Authoritative Customer');
+      expect(localCustomers.single.syncStatus, 'synced');
+
+      final finalServerCustomers = await serverRepository.getAll();
+      expect(
+        finalServerCustomers.single.name,
+        'Windows Authoritative Customer',
+      );
+      // The pull acknowledgement marks the Windows copy as synced after the
+      // Android client successfully applies it.
+      expect(finalServerCustomers.single.syncStatus, 'synced');
+    },
+  );
 
   test('syncs a bill and all line items from Android to Windows', () async {
     final clientCustomers = CustomerRepository(database: clientDatabase);
-    final clientBills = BillRepository(database: clientDatabase, isNumberAuthority: false);
+    final clientBills = BillRepository(
+      database: clientDatabase,
+      isNumberAuthority: false,
+    );
     final serverCustomers = CustomerRepository(database: serverDatabase);
-    final serverBills = BillRepository(database: serverDatabase, isNumberAuthority: true);
+    final serverBills = BillRepository(
+      database: serverDatabase,
+      isNumberAuthority: true,
+    );
 
     final customer = makeCustomer(
       uuid: 'bill-push-customer',
@@ -435,20 +657,26 @@ void main() {
     expect(serverBill.customerUuid, customer.uuid);
     expect(serverBill.customerId, serverCustomer.id);
     expect(serverItems, hasLength(2));
-    expect(serverItems.map((item) => item.uuid), containsAll([
-      'bill-push-item-1',
-      'bill-push-item-2',
-    ]));
-    expect(serverItems.map((item) => item.description), containsAll([
-      'Blouse embroidery',
-      'Border embroidery',
-    ]));
+    expect(
+      serverItems.map((item) => item.uuid),
+      containsAll(['bill-push-item-1', 'bill-push-item-2']),
+    );
+    expect(
+      serverItems.map((item) => item.description),
+      containsAll(['Blouse embroidery', 'Border embroidery']),
+    );
   });
 
   test('pulls a Windows bill and its line items into Android', () async {
-    final clientBills = BillRepository(database: clientDatabase, isNumberAuthority: false);
+    final clientBills = BillRepository(
+      database: clientDatabase,
+      isNumberAuthority: false,
+    );
     final serverCustomers = CustomerRepository(database: serverDatabase);
-    final serverBills = BillRepository(database: serverDatabase, isNumberAuthority: true);
+    final serverBills = BillRepository(
+      database: serverDatabase,
+      isNumberAuthority: true,
+    );
 
     final customer = makeCustomer(
       uuid: 'bill-pull-customer',
@@ -460,8 +688,9 @@ void main() {
     await serverCustomers.markSynced(customer.uuid);
     await syncWithRealHttpClient();
 
-    final localCustomer =
-        (await CustomerRepository(database: clientDatabase).getAll()).single;
+    final localCustomer = (await CustomerRepository(
+      database: clientDatabase,
+    ).getAll()).single;
 
     final serverCustomer = (await serverCustomers.getAll()).single;
     final bill = makeBill(
@@ -515,101 +744,116 @@ void main() {
     expect(repeatedBills.single.billNumber, 'BILL-20260101-000001');
   });
 
-  test('replaces a synced bill and its items when Windows sends changes',
-      () async {
-    final clientBills = BillRepository(database: clientDatabase, isNumberAuthority: false);
+  test(
+    'replaces a synced bill and its items when Windows sends changes',
+    () async {
+      final clientBills = BillRepository(
+        database: clientDatabase,
+        isNumberAuthority: false,
+      );
+      final serverCustomers = CustomerRepository(database: serverDatabase);
+      final serverBills = BillRepository(
+        database: serverDatabase,
+        isNumberAuthority: true,
+      );
+
+      final customer = makeCustomer(
+        uuid: 'bill-update-customer',
+        name: 'Bill Update Customer',
+        syncStatus: 'synced',
+      );
+
+      await serverCustomers.insert(customer);
+      await serverCustomers.markSynced(customer.uuid);
+
+      await syncWithRealHttpClient();
+
+      final serverCustomer = (await serverCustomers.getAll()).single;
+      final originalBill = makeBill(
+        uuid: 'bill-update',
+        customerId: serverCustomer.id!,
+        customerUuid: serverCustomer.uuid,
+        billNumber: 'INV-3001',
+        syncStatus: 'synced',
+        notes: 'Original bill',
+      );
+
+      await serverBills.insert(
+        bill: originalBill,
+        items: [
+          makeItem(
+            uuid: 'bill-update-item-1',
+            description: 'Original embroidery',
+            quantity: 1,
+            ratePaise: 100000,
+            amountPaise: 100000,
+          ),
+        ],
+      );
+      await serverBills.markSynced(originalBill.uuid);
+
+      final firstResult = await syncWithRealHttpClient();
+      expect(firstResult.billsPulled, 1);
+
+      final localBillBeforeUpdate = (await clientBills.getAll()).single;
+      final localItemsBeforeUpdate = await clientBills.getItems(
+        localBillBeforeUpdate.id!,
+      );
+      expect(localItemsBeforeUpdate, hasLength(1));
+
+      await serverBills.deleteAll();
+      final updatedBill = originalBill.copyWith(
+        syncStatus: 'synced',
+        amountPaidPaise: 154000,
+        notes: 'Updated by Windows',
+        updatedAt: DateTime.utc(2026, 1, 2),
+      );
+      await serverBills.insert(
+        bill: updatedBill,
+        items: [
+          makeItem(
+            uuid: 'bill-update-item-2',
+            description: 'Updated embroidery',
+            quantity: 3,
+            ratePaise: 60000,
+            amountPaise: 180000,
+          ),
+        ],
+      );
+      await serverBills.markSynced(updatedBill.uuid);
+
+      final secondResult = await syncWithRealHttpClient();
+
+      expect(secondResult.connected, isTrue);
+      expect(secondResult.billsPushed, 0);
+      expect(secondResult.billsPulled, 1);
+
+      final localBills = await clientBills.getAll();
+      expect(localBills, hasLength(1));
+      expect(localBills.single.uuid, originalBill.uuid);
+      expect(localBills.single.notes, 'Updated by Windows');
+      expect(localBills.single.amountPaidPaise, 154000);
+      expect(localBills.single.syncStatus, 'synced');
+
+      final localItems = await clientBills.getItems(localBills.single.id!);
+      expect(localItems, hasLength(1));
+      expect(localItems.single.uuid, 'bill-update-item-2');
+      expect(localItems.single.description, 'Updated embroidery');
+      expect(localItems.single.quantity, 3);
+      expect(localItems.single.amountPaise, 180000);
+    },
+  );
+
+  test('Windows pending bill remains canonical over Android edits', () async {
+    final clientBills = BillRepository(
+      database: clientDatabase,
+      isNumberAuthority: false,
+    );
     final serverCustomers = CustomerRepository(database: serverDatabase);
-    final serverBills = BillRepository(database: serverDatabase, isNumberAuthority: true);
-
-    final customer = makeCustomer(
-      uuid: 'bill-update-customer',
-      name: 'Bill Update Customer',
-      syncStatus: 'synced',
+    final serverBills = BillRepository(
+      database: serverDatabase,
+      isNumberAuthority: true,
     );
-
-    await serverCustomers.insert(customer);
-    await serverCustomers.markSynced(customer.uuid);
-
-    await syncWithRealHttpClient();
-
-    final serverCustomer = (await serverCustomers.getAll()).single;
-    final originalBill = makeBill(
-      uuid: 'bill-update',
-      customerId: serverCustomer.id!,
-      customerUuid: serverCustomer.uuid,
-      billNumber: 'INV-3001',
-      syncStatus: 'synced',
-      notes: 'Original bill',
-    );
-
-    await serverBills.insert(
-      bill: originalBill,
-      items: [
-        makeItem(
-          uuid: 'bill-update-item-1',
-          description: 'Original embroidery',
-          quantity: 1,
-          ratePaise: 100000,
-          amountPaise: 100000,
-        ),
-      ],
-    );
-    await serverBills.markSynced(originalBill.uuid);
-
-    final firstResult = await syncWithRealHttpClient();
-    expect(firstResult.billsPulled, 1);
-
-    final localBillBeforeUpdate = (await clientBills.getAll()).single;
-    final localItemsBeforeUpdate =
-        await clientBills.getItems(localBillBeforeUpdate.id!);
-    expect(localItemsBeforeUpdate, hasLength(1));
-
-    await serverBills.deleteAll();
-    final updatedBill = originalBill.copyWith(
-      syncStatus: 'synced',
-      amountPaidPaise: 154000,
-      notes: 'Updated by Windows',
-      updatedAt: DateTime.utc(2026, 1, 2),
-    );
-    await serverBills.insert(
-      bill: updatedBill,
-      items: [
-        makeItem(
-          uuid: 'bill-update-item-2',
-          description: 'Updated embroidery',
-          quantity: 3,
-          ratePaise: 60000,
-          amountPaise: 180000,
-        ),
-      ],
-    );
-    await serverBills.markSynced(updatedBill.uuid);
-
-    final secondResult = await syncWithRealHttpClient();
-
-    expect(secondResult.connected, isTrue);
-    expect(secondResult.billsPushed, 0);
-    expect(secondResult.billsPulled, 1);
-
-    final localBills = await clientBills.getAll();
-    expect(localBills, hasLength(1));
-    expect(localBills.single.uuid, originalBill.uuid);
-    expect(localBills.single.notes, 'Updated by Windows');
-    expect(localBills.single.amountPaidPaise, 154000);
-    expect(localBills.single.syncStatus, 'synced');
-
-    final localItems = await clientBills.getItems(localBills.single.id!);
-    expect(localItems, hasLength(1));
-    expect(localItems.single.uuid, 'bill-update-item-2');
-    expect(localItems.single.description, 'Updated embroidery');
-    expect(localItems.single.quantity, 3);
-    expect(localItems.single.amountPaise, 180000);
-  });
-
-  test('rejected bill push stays pending after full sync', () async {
-    final clientBills = BillRepository(database: clientDatabase, isNumberAuthority: false);
-    final serverCustomers = CustomerRepository(database: serverDatabase);
-    final serverBills = BillRepository(database: serverDatabase, isNumberAuthority: true);
 
     final customer = makeCustomer(
       uuid: 'bill-conflict-customer',
@@ -643,9 +887,9 @@ void main() {
       ],
     );
 
-    // First sync establishes the shared bill on both sides. Then Windows is
-    // deliberately put back into a pending state to simulate a conflicting
-    // Windows-side edit. The next Android push must therefore be rejected.
+    // First sync establishes the shared bill on both sides. Windows is then
+    // marked pending to represent a Windows-side edit. A same-UUID Android
+    // push must receive the complete Windows record as the canonical version.
     await syncWithRealHttpClient();
     await serverDatabase.update(
       'bills',
@@ -687,22 +931,24 @@ void main() {
     final result = await syncWithRealHttpClient();
 
     expect(result.connected, isTrue);
-    expect(result.billsPushed, 0);
+    expect(result.billsPushed, 1);
 
     final localBills = await clientBills.getAll();
     expect(localBills, hasLength(1));
     expect(localBills.single.uuid, 'bill-conflict');
-    expect(localBills.single.notes, 'Android version');
-    expect(localBills.single.syncStatus, 'pending');
+    expect(localBills.single.billNumber, 'INV-4001');
+    expect(localBills.single.notes, 'Windows version');
+    expect(localBills.single.syncStatus, 'synced');
 
     final localItems = await clientBills.getItems(localBills.single.id!);
     expect(localItems, hasLength(1));
-    expect(localItems.single.uuid, 'bill-conflict-client-item');
+    expect(localItems.single.uuid, 'bill-conflict-server-item');
+    expect(localItems.single.description, 'Windows item');
 
     final serverBillsList = await serverBills.getAll();
     expect(serverBillsList, hasLength(1));
     expect(serverBillsList.single.notes, 'Windows version');
-    expect(serverBillsList.single.syncStatus, 'pending');
+    expect(serverBillsList.single.syncStatus, 'synced');
 
     final serverItems = await serverBills.getItems(serverBillsList.single.id!);
     expect(serverItems, hasLength(1));
@@ -713,12 +959,24 @@ void main() {
     final clientCustomers = CustomerRepository(database: clientDatabase);
     final clientOrders = OrderRepository(database: clientDatabase);
     final clientOrderItems = OrderItemRepository(database: clientDatabase);
-    final clientInvoices = InvoiceRepository(database: clientDatabase, isNumberAuthority: false);
-    final clientBills = BillRepository(database: clientDatabase, isNumberAuthority: false);
+    final clientInvoices = InvoiceRepository(
+      database: clientDatabase,
+      isNumberAuthority: false,
+    );
+    final clientBills = BillRepository(
+      database: clientDatabase,
+      isNumberAuthority: false,
+    );
     final serverOrders = OrderRepository(database: serverDatabase);
     final serverOrderItems = OrderItemRepository(database: serverDatabase);
-    final serverInvoices = InvoiceRepository(database: serverDatabase, isNumberAuthority: true);
-    final serverBills = BillRepository(database: serverDatabase, isNumberAuthority: true);
+    final serverInvoices = InvoiceRepository(
+      database: serverDatabase,
+      isNumberAuthority: true,
+    );
+    final serverBills = BillRepository(
+      database: serverDatabase,
+      isNumberAuthority: true,
+    );
 
     final customer = makeCustomer(
       uuid: 'graph-customer',
@@ -763,21 +1021,22 @@ void main() {
       ],
     );
 
-    final bill = makeBill(
-      uuid: 'graph-bill',
-      customerId: localCustomer.id!,
-      customerUuid: localCustomer.uuid,
-      billNumber: 'INV-000001',
-      amountPaidPaise: 100000,
-    ).copyWith(
-      orderId: localOrder.id,
-      orderUuid: localOrder.uuid,
-      subtotalPaise: 100000,
-      discountPaise: 0,
-      taxPaise: 0,
-      totalPaise: 100000,
-      amountPaidPaise: 100000,
-    );
+    final bill =
+        makeBill(
+          uuid: 'graph-bill',
+          customerId: localCustomer.id!,
+          customerUuid: localCustomer.uuid,
+          billNumber: 'INV-000001',
+          amountPaidPaise: 100000,
+        ).copyWith(
+          orderId: localOrder.id,
+          orderUuid: localOrder.uuid,
+          subtotalPaise: 100000,
+          discountPaise: 0,
+          taxPaise: 0,
+          totalPaise: 100000,
+          amountPaidPaise: 100000,
+        );
     await clientBills.insert(
       bill: bill,
       items: [
@@ -819,328 +1078,372 @@ void main() {
     expect(serverBillItems.single.billId, serverBill.id);
   });
 
+  test(
+    'preserves a colliding local order graph alongside Windows canonical data',
+    () async {
+      final clientCustomers = CustomerRepository(database: clientDatabase);
+      final clientOrders = OrderRepository(database: clientDatabase);
+      final clientOrderItems = OrderItemRepository(database: clientDatabase);
+      final clientInvoices = InvoiceRepository(
+        database: clientDatabase,
+        isNumberAuthority: false,
+      );
+      final clientBills = BillRepository(
+        database: clientDatabase,
+        isNumberAuthority: false,
+      );
+      final serverCustomers = CustomerRepository(database: serverDatabase);
+      final serverOrders = OrderRepository(database: serverDatabase);
+      final serverOrderItems = OrderItemRepository(database: serverDatabase);
+      final serverInvoices = InvoiceRepository(
+        database: serverDatabase,
+        isNumberAuthority: true,
+      );
+      final serverBills = BillRepository(
+        database: serverDatabase,
+        isNumberAuthority: true,
+      );
 
-  test('replaces a stale order graph with the Windows canonical graph', () async {
-    final clientCustomers = CustomerRepository(database: clientDatabase);
-    final clientOrders = OrderRepository(database: clientDatabase);
-    final clientOrderItems = OrderItemRepository(database: clientDatabase);
-    final clientInvoices = InvoiceRepository(database: clientDatabase, isNumberAuthority: false);
-    final clientBills = BillRepository(database: clientDatabase, isNumberAuthority: false);
-    final serverCustomers = CustomerRepository(database: serverDatabase);
-    final serverOrders = OrderRepository(database: serverDatabase);
-    final serverOrderItems = OrderItemRepository(database: serverDatabase);
-    final serverInvoices = InvoiceRepository(database: serverDatabase, isNumberAuthority: true);
-    final serverBills = BillRepository(database: serverDatabase, isNumberAuthority: true);
-
-    final customer = makeCustomer(
-      uuid: 'graph-reconcile-customer',
-      name: 'Graph Reconcile Customer',
-      syncStatus: 'synced',
-    );
-    await serverCustomers.insert(customer);
-    await serverCustomers.markSynced(customer.uuid);
-    await syncWithRealHttpClient();
-
-    final serverCustomer = (await serverCustomers.getAll()).single;
-    final canonicalOrder = makeOrder(
-      uuid: 'canonical-graph-order',
-      customerId: serverCustomer.id!,
-      orderNumber: 'ORD-000001',
-      syncStatus: 'synced',
-      status: 'In Progress',
-    );
-    await serverOrders.insert(canonicalOrder);
-    await serverOrders.markSynced(canonicalOrder.uuid);
-    final serverOrder = (await serverOrders.getAll()).single;
-
-    await serverOrderItems.insert(
-      makeOrderItem(
-        uuid: 'canonical-order-item',
-        orderId: serverOrder.id!,
-        workType: 'Embroidery',
-        garmentType: 'Blouse',
-      ),
-    );
-
-    final canonicalInvoice = makeInvoice(
-      uuid: 'canonical-invoice',
-      orderId: serverOrder.id!,
-      orderUuid: serverOrder.uuid,
-      customerId: serverCustomer.id!,
-      customerUuid: serverCustomer.uuid,
-      syncStatus: 'synced',
-    );
-    await serverInvoices.create(
-      invoice: canonicalInvoice,
-      items: [
-        makeInvoiceItem(
-          uuid: 'canonical-invoice-item',
-          description: 'Canonical blouse embroidery',
-        ),
-      ],
-    );
-    await serverInvoices.markSynced(canonicalInvoice.uuid);
-
-    final canonicalBill = makeBill(
-      uuid: 'canonical-bill',
-      customerId: serverCustomer.id!,
-      customerUuid: serverCustomer.uuid,
-      billNumber: 'INV-000001',
-      syncStatus: 'synced',
-      amountPaidPaise: 100000,
-    ).copyWith(
-      orderId: serverOrder.id,
-      orderUuid: serverOrder.uuid,
-      subtotalPaise: 100000,
-      discountPaise: 0,
-      taxPaise: 0,
-      totalPaise: 100000,
-      amountPaidPaise: 100000,
-    );
-    await serverBills.insert(
-      bill: canonicalBill,
-      items: [
-        makeItem(
-          uuid: 'canonical-bill-item',
-          description: 'Canonical blouse embroidery',
-          quantity: 1,
-          ratePaise: 100000,
-          amountPaise: 100000,
-        ),
-      ],
-    );
-    await serverBills.markSynced(canonicalBill.uuid);
-
-    final localCustomer = (await clientCustomers.getAll()).single;
-    final staleOrder = makeOrder(
-      uuid: 'stale-graph-order',
-      customerId: localCustomer.id!,
-      orderNumber: 'ORD-000001',
-      syncStatus: 'synced',
-      status: 'In Progress',
-    );
-    await clientOrders.insert(staleOrder);
-    await clientOrders.markSynced(staleOrder.uuid);
-    final localStaleOrder = (await clientOrders.getAll()).single;
-
-    await clientOrderItems.insert(
-      makeOrderItem(
-        uuid: 'stale-order-item',
-        orderId: localStaleOrder.id!,
-        workType: 'Aari',
-        garmentType: 'Old blouse',
-      ),
-    );
-
-    final staleInvoice = makeInvoice(
-      uuid: 'stale-invoice',
-      orderId: localStaleOrder.id!,
-      orderUuid: localStaleOrder.uuid,
-      customerId: localCustomer.id!,
-      customerUuid: localCustomer.uuid,
-      syncStatus: 'synced',
-    );
-    await clientInvoices.create(
-      invoice: staleInvoice,
-      items: [
-        makeInvoiceItem(
-          uuid: 'stale-invoice-item',
-          description: 'Stale invoice item',
-        ),
-      ],
-    );
-    await clientInvoices.markSynced(staleInvoice.uuid);
-
-    final staleBill = makeBill(
-      uuid: 'stale-bill',
-      customerId: localCustomer.id!,
-      customerUuid: localCustomer.uuid,
-      billNumber: 'INV-000001',
-      syncStatus: 'synced',
-      amountPaidPaise: 100000,
-    ).copyWith(
-      orderId: localStaleOrder.id,
-      orderUuid: localStaleOrder.uuid,
-      subtotalPaise: 100000,
-      discountPaise: 0,
-      taxPaise: 0,
-      totalPaise: 100000,
-      amountPaidPaise: 100000,
-    );
-    await clientBills.insert(
-      bill: staleBill,
-      items: [
-        makeItem(
-          uuid: 'stale-bill-item',
-          description: 'Stale bill item',
-          quantity: 1,
-          ratePaise: 100000,
-          amountPaise: 100000,
-        ),
-      ],
-    );
-    await clientBills.markSynced(staleBill.uuid);
-
-    final result = await syncWithRealHttpClient();
-
-    expect(result.connected, isTrue);
-    expect(result.ordersPushed, 0);
-    expect(result.ordersPulled, 1);
-    expect(result.invoicesPulled, 1);
-    expect(result.billsPulled, 1);
-
-    final localOrders = await clientOrders.getAll();
-    expect(localOrders, hasLength(1));
-    expect(localOrders.single.uuid, canonicalOrder.uuid);
-    expect(localOrders.single.orderNumber, 'ORD-000001');
-
-    final localOrderItems = await clientOrderItems.getByOrder(localOrders.single.id!);
-    expect(localOrderItems, hasLength(1));
-    expect(localOrderItems.single.uuid, 'canonical-order-item');
-    expect(localOrderItems.single.orderId, localOrders.single.id);
-
-    final localInvoices = await clientInvoices.getAll();
-    expect(localInvoices, hasLength(1));
-    expect(localInvoices.single.uuid, canonicalInvoice.uuid);
-    expect(localInvoices.single.orderUuid, canonicalOrder.uuid);
-    expect(localInvoices.single.orderId, localOrders.single.id);
-
-    final localInvoiceItems = await clientInvoices.getItems(localInvoices.single.id!);
-    expect(localInvoiceItems, hasLength(1));
-    expect(localInvoiceItems.single.uuid, 'canonical-invoice-item');
-    expect(localInvoiceItems.single.invoiceId, localInvoices.single.id);
-
-    final localBills = await clientBills.getAll();
-    expect(localBills, hasLength(1));
-    expect(localBills.single.uuid, canonicalBill.uuid);
-    expect(localBills.single.orderUuid, canonicalOrder.uuid);
-    expect(localBills.single.orderId, localOrders.single.id);
-
-    final localBillItems = await clientBills.getItems(localBills.single.id!);
-    expect(localBillItems, hasLength(1));
-    expect(localBillItems.single.uuid, 'canonical-bill-item');
-    expect(localBillItems.single.billId, localBills.single.id);
-
-    await syncWithRealHttpClient();
-    expect(await clientOrders.getAll(), hasLength(1));
-    expect((await clientOrders.getAll()).single.orderNumber, 'ORD-000001');
-    expect(await clientInvoices.getAll(), hasLength(1));
-    expect((await clientInvoices.getAll()).single.invoiceNumber, 'INV-000001');
-    expect(await clientBills.getAll(), hasLength(1));
-    expect((await clientBills.getAll()).single.billNumber, 'BILL-20260101-000001');
-  });
-
-  test('preserves pending bills when a stale order number is reconciled', () async {
-    final customers = CustomerRepository(database: clientDatabase);
-    final orders = OrderRepository(database: clientDatabase);
-    final bills = BillRepository(
-      database: clientDatabase,
-      isNumberAuthority: false,
-    );
-    final customer = makeCustomer(
-      uuid: 'pending-order-dependency-customer',
-      name: 'Pending Dependency Customer',
-      syncStatus: 'synced',
-    );
-    await customers.insert(customer);
-    await customers.markSynced(customer.uuid);
-    final localCustomer = (await customers.getAll()).single;
-
-    final staleOrder = makeOrder(
-      uuid: 'stale-order-with-pending-bill',
-      customerId: localCustomer.id!,
-      orderNumber: 'ORD-000001',
-      syncStatus: 'synced',
-    );
-    await orders.insert(staleOrder);
-    await orders.markSynced(staleOrder.uuid);
-    final savedOrder = (await orders.getAll()).single;
-
-    final pendingBill = makeBill(
-      uuid: 'pending-bill-on-stale-order',
-      customerId: localCustomer.id!,
-      customerUuid: localCustomer.uuid,
-      billNumber: 'BILL-LOCAL',
-    ).copyWith(
-      orderId: savedOrder.id,
-      orderUuid: savedOrder.uuid,
-    );
-    await bills.insert(
-      bill: pendingBill,
-      items: [
-        makeItem(
-          uuid: 'pending-bill-item',
-          description: 'Pending embroidery work',
-          quantity: 1,
-          ratePaise: 10000,
-          amountPaise: 10000,
-        ),
-      ],
-    );
-
-    final canonicalOrder = makeOrder(
-      uuid: 'windows-canonical-order',
-      customerId: localCustomer.id!,
-      orderNumber: 'ORD-000001',
-      syncStatus: 'synced',
-    );
-    expect(await orders.upsertFromSync(canonicalOrder, []), isFalse);
-
-    final savedOrders = await orders.getAll();
-    expect(savedOrders, hasLength(1));
-    expect(savedOrders.single.uuid, staleOrder.uuid);
-    final savedBill = (await bills.getAll()).single;
-    expect(savedBill.uuid, pendingBill.uuid);
-    expect(savedBill.syncStatus, 'pending');
-  });
-
-  test('pulls an older order when it is among the 100 most recently updated', () async {
-    final serverCustomers = CustomerRepository(database: serverDatabase);
-    final serverOrders = OrderRepository(database: serverDatabase);
-    final clientOrders = OrderRepository(database: clientDatabase);
-
-    final customer = makeCustomer(
-      uuid: 'recent-update-window-customer',
-      name: 'Recent Update Window Customer',
-      syncStatus: 'synced',
-    );
-    await serverCustomers.insert(customer);
-    await serverCustomers.markSynced(customer.uuid);
-    await syncWithRealHttpClient();
-
-    final serverCustomer = (await serverCustomers.getAll()).single;
-    final target = makeOrder(
-      uuid: 'recently-updated-old-order',
-      customerId: serverCustomer.id!,
-      orderNumber: 'ORD-000001',
-      syncStatus: 'synced',
-    ).copyWith(
-      updatedAt: DateTime.utc(2026, 1, 2),
-    );
-    await serverOrders.insert(target);
-    await serverOrders.markSynced(target.uuid);
-
-    for (var i = 2; i <= 101; i++) {
-      final order = makeOrder(
-        uuid: 'older-window-order-$i',
-        customerId: serverCustomer.id!,
-        orderNumber: 'ORD-${i.toString().padLeft(6, '0')}',
+      final customer = makeCustomer(
+        uuid: 'graph-reconcile-customer',
+        name: 'Graph Reconcile Customer',
         syncStatus: 'synced',
       );
-      await serverOrders.insert(order);
-      await serverOrders.markSynced(order.uuid);
-    }
+      await serverCustomers.insert(customer);
+      await serverCustomers.markSynced(customer.uuid);
+      await syncWithRealHttpClient();
 
-    final result = await syncWithRealHttpClient();
+      final serverCustomer = (await serverCustomers.getAll()).single;
+      final canonicalOrder = makeOrder(
+        uuid: 'canonical-graph-order',
+        customerId: serverCustomer.id!,
+        orderNumber: 'ORD-000001',
+        syncStatus: 'synced',
+        status: 'In Progress',
+      );
+      await serverOrders.insert(canonicalOrder);
+      await serverOrders.markSynced(canonicalOrder.uuid);
+      final serverOrder = (await serverOrders.getAll()).single;
 
-    expect(result.connected, isTrue);
-    expect(result.ordersPulled, 100);
+      await serverOrderItems.insert(
+        makeOrderItem(
+          uuid: 'canonical-order-item',
+          orderId: serverOrder.id!,
+          workType: 'Embroidery',
+          garmentType: 'Blouse',
+        ),
+      );
 
-    final localOrders = await clientOrders.getAll();
-    expect(localOrders, hasLength(100));
-    final pulledTarget = localOrders.singleWhere((order) => order.uuid == target.uuid);
-    expect(pulledTarget.updatedAt, target.updatedAt);
-  });
+      final canonicalInvoice = makeInvoice(
+        uuid: 'canonical-invoice',
+        orderId: serverOrder.id!,
+        orderUuid: serverOrder.uuid,
+        customerId: serverCustomer.id!,
+        customerUuid: serverCustomer.uuid,
+        syncStatus: 'synced',
+      );
+      await serverInvoices.create(
+        invoice: canonicalInvoice,
+        items: [
+          makeInvoiceItem(
+            uuid: 'canonical-invoice-item',
+            description: 'Canonical blouse embroidery',
+          ),
+        ],
+      );
+      await serverInvoices.markSynced(canonicalInvoice.uuid);
+
+      final canonicalBill =
+          makeBill(
+            uuid: 'canonical-bill',
+            customerId: serverCustomer.id!,
+            customerUuid: serverCustomer.uuid,
+            billNumber: 'INV-000002',
+            syncStatus: 'synced',
+            amountPaidPaise: 100000,
+          ).copyWith(
+            orderId: serverOrder.id,
+            orderUuid: serverOrder.uuid,
+            subtotalPaise: 100000,
+            discountPaise: 0,
+            taxPaise: 0,
+            totalPaise: 100000,
+            amountPaidPaise: 100000,
+          );
+      await serverBills.insert(
+        bill: canonicalBill,
+        items: [
+          makeItem(
+            uuid: 'canonical-bill-item',
+            description: 'Canonical blouse embroidery',
+            quantity: 1,
+            ratePaise: 100000,
+            amountPaise: 100000,
+          ),
+        ],
+      );
+      await serverBills.markSynced(canonicalBill.uuid);
+
+      final localCustomer = (await clientCustomers.getAll()).single;
+      final staleOrder = makeOrder(
+        uuid: 'stale-graph-order',
+        customerId: localCustomer.id!,
+        orderNumber: 'ORD-000001',
+        syncStatus: 'synced',
+        status: 'In Progress',
+      );
+      await clientOrders.insert(staleOrder);
+      final localStaleOrder = (await clientOrders.getAll()).single;
+
+      await clientOrderItems.insert(
+        makeOrderItem(
+          uuid: 'stale-order-item',
+          orderId: localStaleOrder.id!,
+          workType: 'Aari',
+          garmentType: 'Old blouse',
+        ),
+      );
+
+      final staleInvoice = makeInvoice(
+        uuid: 'stale-invoice',
+        orderId: localStaleOrder.id!,
+        orderUuid: localStaleOrder.uuid,
+        customerId: localCustomer.id!,
+        customerUuid: localCustomer.uuid,
+        syncStatus: 'synced',
+        invoiceNumber: 'INV-000002',
+      );
+      await clientInvoices.create(
+        invoice: staleInvoice,
+        items: [
+          makeInvoiceItem(
+            uuid: 'stale-invoice-item',
+            description: 'Stale invoice item',
+          ),
+        ],
+      );
+      await clientInvoices.markSynced(staleInvoice.uuid);
+
+      final staleBill =
+          makeBill(
+            uuid: 'stale-bill',
+            customerId: localCustomer.id!,
+            customerUuid: localCustomer.uuid,
+            billNumber: 'INV-000001',
+            syncStatus: 'synced',
+            amountPaidPaise: 100000,
+          ).copyWith(
+            orderId: localStaleOrder.id,
+            orderUuid: localStaleOrder.uuid,
+            subtotalPaise: 100000,
+            discountPaise: 0,
+            taxPaise: 0,
+            totalPaise: 100000,
+            amountPaidPaise: 100000,
+          );
+      await clientBills.insert(
+        bill: staleBill,
+        items: [
+          makeItem(
+            uuid: 'stale-bill-item',
+            description: 'Stale bill item',
+            quantity: 1,
+            ratePaise: 100000,
+            amountPaise: 100000,
+          ),
+        ],
+      );
+      await clientBills.markSynced(staleBill.uuid);
+
+      final result = await syncWithRealHttpClient();
+
+      expect(result.connected, isTrue);
+      expect(result.ordersPushed, 1);
+      expect(result.ordersPulled, 2);
+      expect(result.invoicesPulled, 1);
+      expect(result.billsPulled, 1);
+
+      final localOrders = await clientOrders.getAll();
+      expect(localOrders, hasLength(2));
+      final localCanonicalOrder = localOrders.singleWhere(
+        (order) => order.uuid == canonicalOrder.uuid,
+      );
+      final reconciledStaleOrder = localOrders.singleWhere(
+        (order) => order.uuid == staleOrder.uuid,
+      );
+      expect(localCanonicalOrder.orderNumber, 'ORD-000001');
+      expect(reconciledStaleOrder.orderNumber, 'ORD-000001A');
+
+      final canonicalOrderItems = await clientOrderItems.getByOrder(
+        localCanonicalOrder.id!,
+      );
+      expect(canonicalOrderItems, hasLength(1));
+      expect(canonicalOrderItems.single.uuid, 'canonical-order-item');
+
+      final staleOrderItems = await clientOrderItems.getByOrder(
+        reconciledStaleOrder.id!,
+      );
+      expect(staleOrderItems, hasLength(1));
+      expect(staleOrderItems.single.uuid, 'stale-order-item');
+
+      final localInvoices = await clientInvoices.getAll();
+      expect(localInvoices, hasLength(2));
+      final pulledInvoice = localInvoices.singleWhere(
+        (invoice) => invoice.uuid == canonicalInvoice.uuid,
+      );
+      final preservedInvoice = localInvoices.singleWhere(
+        (invoice) => invoice.uuid == staleInvoice.uuid,
+      );
+      expect(pulledInvoice.orderUuid, canonicalOrder.uuid);
+      expect(pulledInvoice.orderId, localCanonicalOrder.id);
+      expect(preservedInvoice.orderUuid, staleOrder.uuid);
+      expect(preservedInvoice.orderId, reconciledStaleOrder.id);
+      expect(
+        (await clientInvoices.getItems(pulledInvoice.id!)).single.uuid,
+        'canonical-invoice-item',
+      );
+      expect(
+        (await clientInvoices.getItems(preservedInvoice.id!)).single.uuid,
+        'stale-invoice-item',
+      );
+
+      final localBills = await clientBills.getAll();
+      expect(localBills, hasLength(2));
+      final pulledBill = localBills.singleWhere(
+        (bill) => bill.uuid == canonicalBill.uuid,
+      );
+      final preservedBill = localBills.singleWhere(
+        (bill) => bill.uuid == staleBill.uuid,
+      );
+      expect(pulledBill.orderUuid, canonicalOrder.uuid);
+      expect(pulledBill.orderId, localCanonicalOrder.id);
+      expect(preservedBill.orderUuid, staleOrder.uuid);
+      expect(preservedBill.orderId, reconciledStaleOrder.id);
+      expect(
+        (await clientBills.getItems(pulledBill.id!)).single.uuid,
+        'canonical-bill-item',
+      );
+      expect(
+        (await clientBills.getItems(preservedBill.id!)).single.uuid,
+        'stale-bill-item',
+      );
+    },
+  );
+
+  test(
+    'preserves pending bills when a stale order number is reconciled',
+    () async {
+      final customers = CustomerRepository(database: clientDatabase);
+      final orders = OrderRepository(database: clientDatabase);
+      final bills = BillRepository(
+        database: clientDatabase,
+        isNumberAuthority: false,
+      );
+      final customer = makeCustomer(
+        uuid: 'pending-order-dependency-customer',
+        name: 'Pending Dependency Customer',
+        syncStatus: 'synced',
+      );
+      await customers.insert(customer);
+      await customers.markSynced(customer.uuid);
+      final localCustomer = (await customers.getAll()).single;
+
+      final staleOrder = makeOrder(
+        uuid: 'stale-order-with-pending-bill',
+        customerId: localCustomer.id!,
+        orderNumber: 'ORD-000001',
+        syncStatus: 'synced',
+      );
+      await orders.insert(staleOrder);
+      await orders.markSynced(staleOrder.uuid);
+      final savedOrder = (await orders.getAll()).single;
+
+      final pendingBill = makeBill(
+        uuid: 'pending-bill-on-stale-order',
+        customerId: localCustomer.id!,
+        customerUuid: localCustomer.uuid,
+        billNumber: 'BILL-LOCAL',
+      ).copyWith(orderId: savedOrder.id, orderUuid: savedOrder.uuid);
+      await bills.insert(
+        bill: pendingBill,
+        items: [
+          makeItem(
+            uuid: 'pending-bill-item',
+            description: 'Pending embroidery work',
+            quantity: 1,
+            ratePaise: 10000,
+            amountPaise: 10000,
+          ),
+        ],
+      );
+
+      final canonicalOrder = makeOrder(
+        uuid: 'windows-canonical-order',
+        customerId: localCustomer.id!,
+        orderNumber: 'ORD-000001',
+        syncStatus: 'synced',
+      );
+      expect(await orders.upsertFromSync(canonicalOrder, []), isFalse);
+
+      final savedOrders = await orders.getAll();
+      expect(savedOrders, hasLength(1));
+      expect(savedOrders.single.uuid, staleOrder.uuid);
+      final savedBill = (await bills.getAll()).single;
+      expect(savedBill.uuid, pendingBill.uuid);
+      expect(savedBill.syncStatus, 'pending');
+    },
+  );
+
+  test(
+    'pulls the complete Windows order history, not just a recent page',
+    () async {
+      final serverCustomers = CustomerRepository(database: serverDatabase);
+      final serverOrders = OrderRepository(database: serverDatabase);
+      final clientOrders = OrderRepository(database: clientDatabase);
+
+      final customer = makeCustomer(
+        uuid: 'recent-update-window-customer',
+        name: 'Recent Update Window Customer',
+        syncStatus: 'synced',
+      );
+      await serverCustomers.insert(customer);
+      await serverCustomers.markSynced(customer.uuid);
+      await syncWithRealHttpClient();
+
+      final serverCustomer = (await serverCustomers.getAll()).single;
+      final target = makeOrder(
+        uuid: 'recently-updated-old-order',
+        customerId: serverCustomer.id!,
+        orderNumber: 'ORD-000001',
+        syncStatus: 'synced',
+      ).copyWith(updatedAt: DateTime.utc(2026, 1, 2));
+      await serverOrders.insert(target);
+      await serverOrders.markSynced(target.uuid);
+
+      for (var i = 2; i <= 101; i++) {
+        final order = makeOrder(
+          uuid: 'older-window-order-$i',
+          customerId: serverCustomer.id!,
+          orderNumber: 'ORD-${i.toString().padLeft(6, '0')}',
+          syncStatus: 'synced',
+        );
+        await serverOrders.insert(order);
+        await serverOrders.markSynced(order.uuid);
+      }
+
+      final result = await syncWithRealHttpClient();
+
+      expect(result.connected, isTrue);
+      expect(result.ordersPulled, 101);
+
+      final localOrders = await clientOrders.getAll();
+      expect(localOrders, hasLength(101));
+      final pulledTarget = localOrders.singleWhere(
+        (order) => order.uuid == target.uuid,
+      );
+      expect(pulledTarget.updatedAt, target.updatedAt);
+    },
+  );
   test('syncs an order and all line items from Android to Windows', () async {
     final clientCustomers = CustomerRepository(database: clientDatabase);
     final clientOrders = OrderRepository(database: clientDatabase);
@@ -1184,7 +1487,9 @@ void main() {
     final serverOrder = (await serverOrders.getAll()).single;
     expect(serverOrder.uuid, order.uuid);
     expect(serverOrder.orderNumber, 'ORD-000001');
-    final serverCustomer = (await CustomerRepository(database: serverDatabase).getAll()).single;
+    final serverCustomer = (await CustomerRepository(
+      database: serverDatabase,
+    ).getAll()).single;
     expect(serverOrder.customerId, serverCustomer.id);
     expect(serverOrder.stitchingPricePaise, 25000);
 
@@ -1246,7 +1551,9 @@ void main() {
     expect(localOrders.single.status, 'In Progress');
     expect(localOrders.single.syncStatus, 'synced');
 
-    final localItems = await clientOrderItems.getByOrder(localOrders.single.id!);
+    final localItems = await clientOrderItems.getByOrder(
+      localOrders.single.id!,
+    );
     expect(localItems, hasLength(1));
     expect(localItems.single.uuid, 'order-pull-item');
     expect(localItems.single.workType, 'Aari');
@@ -1301,177 +1608,190 @@ void main() {
     expect(orders.single.syncStatus, 'pending');
   });
 
-  test('replaces a stale local order when Windows canonical number conflicts', () async {
-    final clientCustomers = CustomerRepository(database: clientDatabase);
-    final clientOrders = OrderRepository(database: clientDatabase);
+  test(
+    'preserves a distinct local order when Windows canonical number conflicts',
+    () async {
+      final clientCustomers = CustomerRepository(database: clientDatabase);
+      final clientOrders = OrderRepository(database: clientDatabase);
 
-    final customer = makeCustomer(
-      uuid: 'order-reconcile-customer',
-      name: 'Reconcile Customer',
-      syncStatus: 'synced',
-    );
-    await clientCustomers.insert(customer);
-    await clientCustomers.markSynced(customer.uuid);
+      final customer = makeCustomer(
+        uuid: 'order-reconcile-customer',
+        name: 'Reconcile Customer',
+        syncStatus: 'synced',
+      );
+      await clientCustomers.insert(customer);
+      await clientCustomers.markSynced(customer.uuid);
 
-    final localCustomer = (await clientCustomers.getAll()).single;
-    final staleOrder = makeOrder(
-      uuid: 'stale-local-order',
-      customerId: localCustomer.id!,
-      orderNumber: 'ORD-000001',
-      syncStatus: 'synced',
-    );
-    await clientOrders.insert(staleOrder);
-    await clientOrders.markSynced(staleOrder.uuid);
+      final localCustomer = (await clientCustomers.getAll()).single;
+      final staleOrder = makeOrder(
+        uuid: 'stale-local-order',
+        customerId: localCustomer.id!,
+        orderNumber: 'ORD-000001',
+        syncStatus: 'synced',
+      );
+      await clientOrders.insert(staleOrder);
+      await clientOrders.markSynced(staleOrder.uuid);
 
-    final incomingOrder = makeOrder(
-      uuid: 'windows-canonical-order',
-      customerId: localCustomer.id!,
-      orderNumber: 'ORD-000001',
-      syncStatus: 'synced',
-    );
+      final incomingOrder = makeOrder(
+        uuid: 'windows-canonical-order',
+        customerId: localCustomer.id!,
+        orderNumber: 'ORD-000001',
+        syncStatus: 'synced',
+      );
 
-    final applied = await clientOrders.upsertFromSync(
-      incomingOrder,
-      <OrderItem>[],
-    );
+      final applied = await clientOrders.upsertFromSync(
+        incomingOrder,
+        <OrderItem>[],
+      );
 
-    expect(applied, isTrue);
+      expect(applied, isFalse);
 
-    final orders = await clientOrders.getAll();
-    expect(orders, hasLength(1));
-    expect(orders.single.uuid, 'windows-canonical-order');
-    expect(orders.single.orderNumber, 'ORD-000001');
-    expect(orders.single.syncStatus, 'synced');
-  });
+      final orders = await clientOrders.getAll();
+      expect(orders, hasLength(1));
+      expect(orders.single.uuid, 'stale-local-order');
+      expect(orders.single.orderNumber, 'ORD-000001');
+      expect(orders.single.syncStatus, 'synced');
+    },
+  );
 
-  test('renumbers a new offline order when Windows already uses its order number', () async {
-    final clientCustomers = CustomerRepository(database: clientDatabase);
-    final clientOrders = OrderRepository(database: clientDatabase);
-    final serverCustomers = CustomerRepository(database: serverDatabase);
-    final serverOrders = OrderRepository(database: serverDatabase);
+  test(
+    'suffixes a new offline order when Windows already uses its order number',
+    () async {
+      final clientCustomers = CustomerRepository(database: clientDatabase);
+      final clientOrders = OrderRepository(database: clientDatabase);
+      final serverCustomers = CustomerRepository(database: serverDatabase);
+      final serverOrders = OrderRepository(database: serverDatabase);
 
-    final customer = makeCustomer(
-      uuid: 'order-number-collision-customer',
-      name: 'Collision Customer',
-    );
-    await clientCustomers.insert(customer);
-    await syncWithRealHttpClient();
+      final customer = makeCustomer(
+        uuid: 'order-number-collision-customer',
+        name: 'Collision Customer',
+      );
+      await clientCustomers.insert(customer);
+      await syncWithRealHttpClient();
 
-    final serverCustomer = (await serverCustomers.getAll()).single;
-    final windowsOrder = makeOrder(
-      uuid: 'windows-existing-order',
-      customerId: serverCustomer.id!,
-      orderNumber: 'ORD-000001',
-      syncStatus: 'synced',
-    );
-    await serverOrders.insert(windowsOrder);
-    await serverOrders.markSynced(windowsOrder.uuid);
+      final serverCustomer = (await serverCustomers.getAll()).single;
+      final windowsOrder = makeOrder(
+        uuid: 'windows-existing-order',
+        customerId: serverCustomer.id!,
+        orderNumber: 'ORD-000001',
+        syncStatus: 'synced',
+      );
+      await serverOrders.insert(windowsOrder);
+      await serverOrders.markSynced(windowsOrder.uuid);
 
-    final localCustomer = (await clientCustomers.getAll()).single;
-    final androidOrder = makeOrder(
-      uuid: 'android-collision-order',
-      customerId: localCustomer.id!,
-      orderNumber: 'ORD-000001',
-      syncStatus: 'pending',
-    );
-    await clientOrders.insert(androidOrder);
+      final localCustomer = (await clientCustomers.getAll()).single;
+      final androidOrder = makeOrder(
+        uuid: 'android-collision-order',
+        customerId: localCustomer.id!,
+        orderNumber: 'ORD-000001',
+        syncStatus: 'pending',
+      );
+      await clientOrders.insert(androidOrder);
 
-    final result = await syncWithRealHttpClient();
+      final result = await syncWithRealHttpClient();
 
-    expect(result.connected, isTrue);
-    expect(result.ordersPushed, 1);
+      expect(result.connected, isTrue);
+      expect(result.ordersPushed, 1);
 
-    final localOrders = await clientOrders.getAll();
-    final pushedOrder = localOrders.singleWhere(
-      (order) => order.uuid == androidOrder.uuid,
-    );
-    expect(pushedOrder.orderNumber, 'ORD-000002');
-    expect(pushedOrder.syncStatus, 'synced');
+      final localOrders = await clientOrders.getAll();
+      final pushedOrder = localOrders.singleWhere(
+        (order) => order.uuid == androidOrder.uuid,
+      );
+      expect(pushedOrder.orderNumber, 'ORD-000001A');
+      expect(pushedOrder.syncStatus, 'synced');
 
-    final serverOrdersAfter = await serverOrders.getAll();
-    final serverOrder = serverOrdersAfter.singleWhere(
-      (order) => order.uuid == androidOrder.uuid,
-    );
-    expect(serverOrder.orderNumber, 'ORD-000002');
-    expect(serverOrder.syncStatus, 'synced');
+      final serverOrdersAfter = await serverOrders.getAll();
+      final serverOrder = serverOrdersAfter.singleWhere(
+        (order) => order.uuid == androidOrder.uuid,
+      );
+      expect(serverOrder.orderNumber, 'ORD-000001A');
+      expect(serverOrder.syncStatus, 'synced');
 
-    expect(
-      serverOrdersAfter.where((order) => order.orderNumber == 'ORD-000001'),
-      hasLength(1),
-    );
-  });
+      expect(
+        serverOrdersAfter.where((order) => order.orderNumber == 'ORD-000001'),
+        hasLength(1),
+      );
+    },
+  );
 
-  test('retains the Windows order number when a retry proposes a collision', () async {
-    final serverCustomers = CustomerRepository(database: serverDatabase);
-    final serverOrders = OrderRepository(database: serverDatabase);
-    final clientCustomers = CustomerRepository(database: clientDatabase);
+  test(
+    'retains the Windows order number when a retry proposes a collision',
+    () async {
+      final serverCustomers = CustomerRepository(database: serverDatabase);
+      final serverOrders = OrderRepository(database: serverDatabase);
+      final clientCustomers = CustomerRepository(database: clientDatabase);
 
-    final customer = makeCustomer(
-      uuid: 'order-retry-customer',
-      name: 'Order Retry Customer',
-      syncStatus: 'synced',
-    );
-    await serverCustomers.insert(customer);
-    await serverCustomers.markSynced(customer.uuid);
+      final customer = makeCustomer(
+        uuid: 'order-retry-customer',
+        name: 'Order Retry Customer',
+        syncStatus: 'synced',
+      );
+      await serverCustomers.insert(customer);
+      await serverCustomers.markSynced(customer.uuid);
 
-    final canonicalOrder = makeOrder(
-      uuid: 'retry-canonical-order',
-      customerId: (await serverCustomers.getAll()).single.id!,
-      orderNumber: 'ORD-000001',
-      syncStatus: 'synced',
-    );
-    final otherOrder = makeOrder(
-      uuid: 'retry-number-owner',
-      customerId: canonicalOrder.customerId,
-      orderNumber: 'ORD-000002',
-      syncStatus: 'synced',
-    );
-    await serverOrders.insert(canonicalOrder);
-    await serverOrders.markSynced(canonicalOrder.uuid);
-    await serverOrders.insert(otherOrder);
-    await serverOrders.markSynced(otherOrder.uuid);
+      final canonicalOrder = makeOrder(
+        uuid: 'retry-canonical-order',
+        customerId: (await serverCustomers.getAll()).single.id!,
+        orderNumber: 'ORD-000001',
+        syncStatus: 'synced',
+      );
+      final otherOrder = makeOrder(
+        uuid: 'retry-number-owner',
+        customerId: canonicalOrder.customerId,
+        orderNumber: 'ORD-000002',
+        syncStatus: 'synced',
+      );
+      await serverOrders.insert(canonicalOrder);
+      await serverOrders.markSynced(canonicalOrder.uuid);
+      await serverOrders.insert(otherOrder);
+      await serverOrders.markSynced(otherOrder.uuid);
 
-    await syncWithRealHttpClient();
+      await syncWithRealHttpClient();
 
-    final localCustomer = (await clientCustomers.getAll()).single;
-    final localOrders = OrderRepository(database: clientDatabase);
-    final localCanonicalOrder = (await localOrders.getAll()).singleWhere(
-      (order) => order.uuid == canonicalOrder.uuid,
-    );
-    final retry = localCanonicalOrder.copyWith(
-      orderNumber: 'ORD-000002',
-      syncStatus: 'pending',
-    );
-    final client = SyncClient(
-      serverAddress: '127.0.0.1',
-      port: server.port!,
-      token: SyncConfig.defaultToken,
-    );
+      final localCustomer = (await clientCustomers.getAll()).single;
+      final localOrders = OrderRepository(database: clientDatabase);
+      final localCanonicalOrder = (await localOrders.getAll()).singleWhere(
+        (order) => order.uuid == canonicalOrder.uuid,
+      );
+      final retry = localCanonicalOrder.copyWith(
+        orderNumber: 'ORD-000002',
+        syncStatus: 'pending',
+      );
+      final client = SyncClient(
+        serverAddress: '127.0.0.1',
+        port: server.port!,
+        token: SyncConfig.defaultToken,
+      );
 
-    final retryItems = await localOrders.getItems(localCanonicalOrder.id!);
-    final returnedNumber = await HttpOverrides.runZoned(
-      () => client.sendOrder(
-        SyncOrder(
-          order: retry,
-          items: retryItems,
-          customerUuid: localCustomer.uuid,
+      final retryItems = await localOrders.getItems(localCanonicalOrder.id!);
+      final returnedNumber = await HttpOverrides.runZoned(
+        () => client.sendOrder(
+          SyncOrder(
+            order: retry,
+            items: retryItems,
+            customerUuid: localCustomer.uuid,
+          ),
         ),
-      ),
-      createHttpClient: (context) =>
-          RealHttpOverrides().createHttpClient(context),
-    );
+        createHttpClient: (context) =>
+            RealHttpOverrides().createHttpClient(context),
+      );
 
-    expect(returnedNumber, 'ORD-000001');
-    final windowsOrders = await serverOrders.getAll();
-    expect(
-      windowsOrders.singleWhere((order) => order.uuid == canonicalOrder.uuid).orderNumber,
-      'ORD-000001',
-    );
-    expect(
-      windowsOrders.singleWhere((order) => order.uuid == otherOrder.uuid).orderNumber,
-      'ORD-000002',
-    );
-  });
+      expect(returnedNumber, 'ORD-000001');
+      final windowsOrders = await serverOrders.getAll();
+      expect(
+        windowsOrders
+            .singleWhere((order) => order.uuid == canonicalOrder.uuid)
+            .orderNumber,
+        'ORD-000001',
+      );
+      expect(
+        windowsOrders
+            .singleWhere((order) => order.uuid == otherOrder.uuid)
+            .orderNumber,
+        'ORD-000002',
+      );
+    },
+  );
 
   test(
     'pulls Windows consumables, spools and activity history by UUID',
@@ -1481,15 +1801,17 @@ void main() {
       final now = DateTime.utc(2026, 10, 30);
 
       // Occupy a local integer ID so synced relationships must resolve by UUID.
-      await androidInventory.insertConsumable(Consumable(
-        uuid: 'android-local-id-offset',
-        category: Consumable.categoryOils,
-        name: 'Local-only oil',
-        trackingType: Consumable.trackingQuantity,
-        stockUnit: Consumable.unitMillilitres,
-        createdAt: now,
-        updatedAt: now,
-      ));
+      await androidInventory.insertConsumable(
+        Consumable(
+          uuid: 'android-local-id-offset',
+          category: Consumable.categoryOils,
+          name: 'Local-only oil',
+          trackingType: Consumable.trackingQuantity,
+          stockUnit: Consumable.unitMillilitres,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
       await androidInventory.markSyncRecordSynced(
         'consumables',
         'android-local-id-offset',
@@ -1518,7 +1840,9 @@ void main() {
       await windowsInventory.insertConsumable(beads);
       await windowsInventory.insertConsumable(thread);
       final savedBeads = await windowsInventory.getConsumableByUuid(beads.uuid);
-      final savedThread = await windowsInventory.getConsumableByUuid(thread.uuid);
+      final savedThread = await windowsInventory.getConsumableByUuid(
+        thread.uuid,
+      );
       await windowsInventory.recordStockIn(
         consumable: savedBeads!,
         quantity: 500,
@@ -1541,7 +1865,9 @@ void main() {
       expect(localBeads!.id, isNot(1));
       expect(await androidInventory.getCurrentStock(localBeads.id!), 500);
 
-      final localThread = await androidInventory.getConsumableByUuid(thread.uuid);
+      final localThread = await androidInventory.getConsumableByUuid(
+        thread.uuid,
+      );
       expect(localThread, isNotNull);
       final localSpools = await androidInventory.getSpools(localThread!.id!);
       expect(localSpools, hasLength(1));
@@ -1560,70 +1886,138 @@ void main() {
   test(
     'pushes Android consumables and activity events without local IDs',
     () async {
-    final androidInventory = ConsumableRepository(database: clientDatabase);
-    final windowsInventory = ConsumableRepository(database: serverDatabase);
-    final now = DateTime.utc(2026, 10, 30);
-    final oil = Consumable(
-      uuid: 'android-oil-sync',
-      category: Consumable.categoryOils,
-      name: 'Thread oil',
-      trackingType: Consumable.trackingQuantity,
-      stockUnit: Consumable.unitMillilitres,
-      reorderLevel: 100,
-      createdAt: now,
-      updatedAt: now,
-    );
+      final androidInventory = ConsumableRepository(database: clientDatabase);
+      final windowsInventory = ConsumableRepository(database: serverDatabase);
+      final now = DateTime.utc(2026, 10, 30);
+      final oil = Consumable(
+        uuid: 'android-oil-sync',
+        category: Consumable.categoryOils,
+        name: 'Thread oil',
+        trackingType: Consumable.trackingQuantity,
+        stockUnit: Consumable.unitMillilitres,
+        reorderLevel: 100,
+        createdAt: now,
+        updatedAt: now,
+      );
 
-    await androidInventory.insertConsumable(oil);
-    final savedOil = (await androidInventory.getConsumables()).single;
-    await androidInventory.recordStockIn(
-      consumable: savedOil,
-      quantity: 250,
-      activityType: 'purchase',
-    );
+      await androidInventory.insertConsumable(oil);
+      final savedOil = (await androidInventory.getConsumables()).single;
+      await androidInventory.recordStockIn(
+        consumable: savedOil,
+        quantity: 250,
+        activityType: 'purchase',
+      );
 
-    final result = await syncWithRealHttpClient();
+      final result = await syncWithRealHttpClient();
 
-    expect(result.connected, isTrue);
-    expect(result.inventoryPushed, 2);
+      expect(result.connected, isTrue);
+      expect(result.inventoryPushed, 2);
 
-    final windowsOil = (await windowsInventory.getConsumables()).single;
-    expect(windowsOil.uuid, oil.uuid);
-    expect(await windowsInventory.getCurrentStock(windowsOil.id!), 250);
+      final windowsOil = (await windowsInventory.getConsumables()).single;
+      expect(windowsOil.uuid, oil.uuid);
+      expect(await windowsInventory.getCurrentStock(windowsOil.id!), 250);
 
-    final windowsRecords = await windowsInventory.getAllSyncRecords();
-    expect(windowsRecords, hasLength(2));
-    expect(
-      windowsRecords.every((record) => record['sync_status'] == 'synced'),
-      isTrue,
-    );
+      final windowsRecords = await windowsInventory.getAllSyncRecords();
+      expect(windowsRecords, hasLength(2));
+      expect(
+        windowsRecords.every((record) => record['sync_status'] == 'synced'),
+        isTrue,
+      );
 
-    final retry = await syncWithRealHttpClient();
-    expect(retry.inventoryPushed, 0);
-    expect((await windowsInventory.getAllSyncRecords()), hasLength(2));
-  });
+      final retry = await syncWithRealHttpClient();
+      expect(retry.inventoryPushed, 0);
+      expect((await windowsInventory.getAllSyncRecords()), hasLength(2));
+    },
+  );
 
   test(
     'reconciles colliding local asset codes to Windows canonical codes',
     () async {
-    final windowsAssets = AssetRepository(database: serverDatabase, isNumberAuthority: true);
-    final androidAssets = AssetRepository(database: clientDatabase, isNumberAuthority: false);
-    final now = DateTime.utc(2026, 10, 30);
+      final windowsAssets = AssetRepository(
+        database: serverDatabase,
+        isNumberAuthority: true,
+      );
+      final androidAssets = AssetRepository(
+        database: clientDatabase,
+        isNumberAuthority: false,
+      );
+      final now = DateTime.utc(2026, 10, 30);
+
+      final windowsAsset = Asset(
+        uuid: 'windows-canonical-asset',
+        name: 'Windows machine',
+        createdAt: now,
+        updatedAt: now,
+      );
+      await windowsAssets.insert(windowsAsset);
+      await windowsAssets.markSynced(windowsAsset.uuid);
+
+      final androidAsset = Asset(
+        uuid: 'android-offline-asset',
+        name: 'Android machine',
+        createdAt: now,
+        updatedAt: now,
+      );
+      await androidAssets.insert(androidAsset);
+
+      final result = await syncWithRealHttpClient();
+
+      expect(result.connected, isTrue);
+      expect(result.assetsPushed, 1);
+      expect(result.assetsPulled, 2);
+
+      final localAssets = await androidAssets.getAll();
+      expect(localAssets, hasLength(2));
+      expect(
+        localAssets
+            .singleWhere((asset) => asset.uuid == windowsAsset.uuid)
+            .assetCode,
+        'AST-0001',
+      );
+      expect(
+        localAssets
+            .singleWhere((asset) => asset.uuid == androidAsset.uuid)
+            .assetCode,
+        'AST-0001A',
+      );
+
+      await syncWithRealHttpClient();
+      final repeatedAssets = await androidAssets.getAll();
+      expect(repeatedAssets, hasLength(2));
+      expect(
+        repeatedAssets
+            .singleWhere((asset) => asset.uuid == windowsAsset.uuid)
+            .assetCode,
+        'AST-0001',
+      );
+      expect(
+        repeatedAssets
+            .singleWhere((asset) => asset.uuid == androidAsset.uuid)
+            .assetCode,
+        'AST-0002',
+      );
+    },
+  );
+
+  test('Windows asset fields win over a same-UUID Android edit', () async {
+    final windowsAssets = AssetRepository(database: serverDatabase);
+    final androidAssets = AssetRepository(database: clientDatabase);
 
     final windowsAsset = Asset(
-      uuid: 'windows-canonical-asset',
+      uuid: 'shared-asset-conflict',
       name: 'Windows machine',
-      createdAt: now,
-      updatedAt: now,
+      manufacturerModel: 'Windows model',
+      createdAt: DateTime.utc(2026, 10, 30),
+      updatedAt: DateTime.utc(2026, 10, 30),
     );
     await windowsAssets.insert(windowsAsset);
-    await windowsAssets.markSynced(windowsAsset.uuid);
 
     final androidAsset = Asset(
-      uuid: 'android-offline-asset',
-      name: 'Android machine',
-      createdAt: now,
-      updatedAt: now,
+      uuid: windowsAsset.uuid,
+      name: 'Android attempted edit',
+      manufacturerModel: 'Android model',
+      createdAt: DateTime.utc(2026, 10, 30),
+      updatedAt: DateTime.utc(2026, 10, 31),
     );
     await androidAssets.insert(androidAsset);
 
@@ -1631,32 +2025,16 @@ void main() {
 
     expect(result.connected, isTrue);
     expect(result.assetsPushed, 1);
-    expect(result.assetsPulled, 2);
 
-    final localAssets = await androidAssets.getAll();
-    expect(localAssets, hasLength(2));
-    expect(
-      localAssets.singleWhere((asset) => asset.uuid == windowsAsset.uuid).assetCode,
-      'AST-0001',
-    );
-    expect(
-      localAssets.singleWhere((asset) => asset.uuid == androidAsset.uuid).assetCode,
-      'AST-0002',
-    );
-
-    await syncWithRealHttpClient();
-    final repeatedAssets = await androidAssets.getAll();
-    expect(repeatedAssets, hasLength(2));
-    expect(
-      repeatedAssets.singleWhere((asset) => asset.uuid == windowsAsset.uuid).assetCode,
-      'AST-0001',
-    );
-    expect(
-      repeatedAssets.singleWhere((asset) => asset.uuid == androidAsset.uuid).assetCode,
-      'AST-0002',
-    );
+    final local = (await androidAssets.getAll()).single;
+    final windows = (await windowsAssets.getAll()).single;
+    expect(local.uuid, windowsAsset.uuid);
+    expect(local.name, 'Windows machine');
+    expect(local.manufacturerModel, 'Windows model');
+    expect(local.syncStatus, Asset.syncStatusSynced);
+    expect(windows.name, 'Windows machine');
+    expect(windows.syncStatus, Asset.syncStatusSynced);
   });
-
 
   test(
     'preserves a pending Android asset when its Windows push is rejected',
@@ -1748,113 +2126,117 @@ void main() {
     },
   );
 
-  test(
-    'preserves a pending Android maintenance edit when Windows sends a deletion tombstone',
-    () async {
-      final windowsAssets = AssetRepository(
-        database: serverDatabase,
-        isNumberAuthority: true,
-      );
-      final androidAssets = AssetRepository(
-        database: clientDatabase,
-        isNumberAuthority: false,
-      );
-      final windowsMaintenance = MaintenanceRepository(database: serverDatabase);
-      final androidMaintenance = MaintenanceRepository(database: clientDatabase);
-      final now = DateTime.utc(2026, 11, 3);
+  test('preserves a pending Android maintenance edit when Windows sends a deletion tombstone', () async {
+    final windowsAssets = AssetRepository(
+      database: serverDatabase,
+      isNumberAuthority: true,
+    );
+    final androidAssets = AssetRepository(
+      database: clientDatabase,
+      isNumberAuthority: false,
+    );
+    final windowsMaintenance = MaintenanceRepository(database: serverDatabase);
+    final androidMaintenance = MaintenanceRepository(database: clientDatabase);
+    final now = DateTime.utc(2026, 11, 3);
 
-      final windowsAssetId = await windowsAssets.insert(Asset(
+    final windowsAssetId = await windowsAssets.insert(
+      Asset(
         uuid: 'maintenance-tombstone-asset',
         name: 'Machine',
         createdAt: now,
         updatedAt: now,
-      ));
-      await windowsAssets.markSynced('maintenance-tombstone-asset');
-      final androidAssetId = await androidAssets.insert(Asset(
+      ),
+    );
+    await windowsAssets.markSynced('maintenance-tombstone-asset');
+    final androidAssetId = await androidAssets.insert(
+      Asset(
         uuid: 'maintenance-tombstone-asset',
         name: 'Machine',
         createdAt: now,
         updatedAt: now,
-      ));
-      await androidAssets.markSynced('maintenance-tombstone-asset');
+      ),
+    );
+    await androidAssets.markSynced('maintenance-tombstone-asset');
 
-      final windowsRecord = MaintenanceRecord(
-        uuid: 'shared-maintenance-tombstone',
-        assetId: windowsAssetId,
-        assetUuid: 'maintenance-tombstone-asset',
-        maintenanceDate: now,
-        description: 'Windows maintenance record',
-        createdAt: now,
-        updatedAt: now,
-      );
-      await windowsMaintenance.insert(windowsRecord);
-      await windowsMaintenance.markDeletedPendingByUuid(windowsRecord.uuid);
-
-      final androidRecord = MaintenanceRecord(
-        uuid: windowsRecord.uuid,
-        assetId: androidAssetId,
-        assetUuid: 'maintenance-tombstone-asset',
-        maintenanceDate: now,
-        description: 'Android offline edit',
-        createdAt: now,
-        updatedAt: now.add(const Duration(minutes: 1)),
-      );
-      final androidRecordId = await androidMaintenance.insert(androidRecord);
-
-      final result = await syncWithRealHttpClient();
-
-      expect(result.connected, isTrue);
-      expect(result.maintenancePushed, 0);
-      expect(result.maintenancePulled, 0);
-
-      final local = await androidMaintenance.getById(androidRecordId);
-      expect(local, isNotNull);
-      expect(local!.description, 'Android offline edit');
-      expect(local.syncStatus, MaintenanceRecord.syncStatusPending);
-    },
-  );
-
-  test(
-    'Windows pending consumable edit wins over an Android conflict',
-    () async {
-    final windowsInventory = ConsumableRepository(database: serverDatabase);
-    final androidInventory = ConsumableRepository(database: clientDatabase);
-    final now = DateTime.utc(2026, 10, 30);
-
-    await windowsInventory.insertConsumable(Consumable(
-      uuid: 'shared-consumable-conflict',
-      category: Consumable.categoryBeads,
-      name: 'Windows version',
-      trackingType: Consumable.trackingQuantity,
-      stockUnit: Consumable.unitGrams,
-      reorderLevel: 200,
+    final windowsRecord = MaintenanceRecord(
+      uuid: 'shared-maintenance-tombstone',
+      assetId: windowsAssetId,
+      assetUuid: 'maintenance-tombstone-asset',
+      maintenanceDate: now,
+      description: 'Windows maintenance record',
       createdAt: now,
       updatedAt: now,
-    ));
-    await androidInventory.insertConsumable(Consumable(
-      uuid: 'shared-consumable-conflict',
-      category: Consumable.categoryBeads,
-      name: 'Android offline edit',
-      trackingType: Consumable.trackingQuantity,
-      stockUnit: Consumable.unitGrams,
-      reorderLevel: 100,
+    );
+    await windowsMaintenance.insert(windowsRecord);
+    await windowsMaintenance.markDeletedPendingByUuid(windowsRecord.uuid);
+
+    final androidRecord = MaintenanceRecord(
+      uuid: windowsRecord.uuid,
+      assetId: androidAssetId,
+      assetUuid: 'maintenance-tombstone-asset',
+      maintenanceDate: now,
+      description: 'Android offline edit',
       createdAt: now,
-      updatedAt: now,
-    ));
+      updatedAt: now.add(const Duration(minutes: 1)),
+    );
+    final androidRecordId = await androidMaintenance.insert(androidRecord);
 
     final result = await syncWithRealHttpClient();
 
     expect(result.connected, isTrue);
-    expect(result.inventoryPushed, 0);
-    expect(result.inventoryPulled, 1);
+    expect(result.maintenancePushed, 0);
+    expect(result.maintenancePulled, 0);
 
-    final local = (await androidInventory.getConsumables()).single;
-    final windows = (await windowsInventory.getConsumables()).single;
-    expect(local.name, 'Windows version');
-    expect(local.reorderLevel, 200);
-    expect(local.syncStatus, 'synced');
-    expect(windows.syncStatus, 'synced');
+    final local = await androidMaintenance.getById(androidRecordId);
+    expect(local, isNotNull);
+    expect(local!.description, 'Android offline edit');
+    expect(local.syncStatus, MaintenanceRecord.syncStatusPending);
   });
 
+  test(
+    'Windows pending consumable edit wins over an Android conflict',
+    () async {
+      final windowsInventory = ConsumableRepository(database: serverDatabase);
+      final androidInventory = ConsumableRepository(database: clientDatabase);
+      final now = DateTime.utc(2026, 10, 30);
 
+      await windowsInventory.insertConsumable(
+        Consumable(
+          uuid: 'shared-consumable-conflict',
+          category: Consumable.categoryBeads,
+          name: 'Windows version',
+          trackingType: Consumable.trackingQuantity,
+          stockUnit: Consumable.unitGrams,
+          reorderLevel: 200,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      await androidInventory.insertConsumable(
+        Consumable(
+          uuid: 'shared-consumable-conflict',
+          category: Consumable.categoryBeads,
+          name: 'Android offline edit',
+          trackingType: Consumable.trackingQuantity,
+          stockUnit: Consumable.unitGrams,
+          reorderLevel: 100,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+
+      final result = await syncWithRealHttpClient();
+
+      expect(result.connected, isTrue);
+      expect(result.inventoryPushed, 0);
+      expect(result.inventoryPulled, 1);
+
+      final local = (await androidInventory.getConsumables()).single;
+      final windows = (await windowsInventory.getConsumables()).single;
+      expect(local.name, 'Windows version');
+      expect(local.reorderLevel, 200);
+      expect(local.syncStatus, 'synced');
+      expect(windows.syncStatus, 'synced');
+    },
+  );
 }

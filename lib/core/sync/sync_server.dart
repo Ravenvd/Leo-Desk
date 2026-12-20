@@ -11,7 +11,6 @@ import '../../features/inventory/models/asset.dart';
 import '../../features/inventory/repositories/asset_repository.dart';
 import '../../features/inventory/repositories/consumable_repository.dart';
 import '../../features/inventory/repositories/maintenance_repository.dart';
-import '../../features/orders/models/order.dart';
 import '../../features/orders/repositories/order_repository.dart';
 import '../../features/staff/repositories/staff_repository.dart';
 import 'sync_client.dart';
@@ -170,12 +169,12 @@ class SyncServer {
         }
         final record = Map<String, Object?>.from(decoded);
         final uuid = record['uuid'] as String;
-        final applied = await _staffRepository.upsertStaffFromSync(record);
-        if (!applied) {
-          await _sendJson(request.response, 409, {'error': 'Staff record has a pending Windows edit.', 'uuid': uuid});
-          return;
-        }
-        await _sendJson(request.response, 200, {'status': 'ok', 'uuid': uuid});
+        final canonical = await _staffRepository.reconcileStaffFromSync(record);
+        await _sendJson(request.response, 200, {
+          'status': 'ok',
+          'uuid': uuid,
+          'canonical_staff': canonical..remove('id'),
+        });
         return;
       }
 
@@ -194,13 +193,21 @@ class SyncServer {
           return;
         }
         final record = Map<String, Object?>.from(decoded);
-        final uuid = record['uuid'] as String;
-        final applied = await _staffRepository.upsertAttendanceFromSync(record);
-        if (!applied) {
-          await _sendJson(request.response, 409, {'error': 'Staff attendance could not be applied.', 'uuid': uuid});
-          return;
+        try {
+          final canonical = await _staffRepository.reconcileAttendanceFromSync(record);
+          final canonicalUuid = canonical['uuid'] as String;
+          await _sendJson(request.response, 200, {
+            'status': 'ok',
+            'requested_uuid': record['uuid'],
+            'uuid': canonicalUuid,
+            'canonical_attendance': canonical..remove('id'),
+            'natural_key_conflict': canonicalUuid != record['uuid'],
+          });
+        } on ArgumentError catch (error) {
+          await _sendJson(request.response, 400, {'error': error.message});
+        } on StateError catch (error) {
+          await _sendJson(request.response, 409, {'error': error.message});
         }
-        await _sendJson(request.response, 200, {'status': 'ok', 'uuid': uuid});
         return;
       }
 
@@ -219,13 +226,19 @@ class SyncServer {
           return;
         }
         final record = Map<String, Object?>.from(decoded);
-        final uuid = record['uuid'] as String;
-        final applied = await _staffRepository.upsertPaymentFromSync(record);
-        if (!applied) {
-          await _sendJson(request.response, 409, {'error': 'Staff payment could not be applied.', 'uuid': uuid});
-          return;
+        try {
+          final canonical = await _staffRepository.reconcilePaymentFromSync(record);
+          final canonicalUuid = canonical['uuid'] as String;
+          await _sendJson(request.response, 200, {
+            'status': 'ok',
+            'uuid': canonicalUuid,
+            'canonical_payment': canonical..remove('id'),
+          });
+        } on ArgumentError catch (error) {
+          await _sendJson(request.response, 400, {'error': error.message});
+        } on StateError catch (error) {
+          await _sendJson(request.response, 409, {'error': error.message});
         }
-        await _sendJson(request.response, 200, {'status': 'ok', 'uuid': uuid});
         return;
       }
 
@@ -315,15 +328,34 @@ class SyncServer {
           await _sendJson(request.response, 400, {'error': 'Invalid asset data.'});
           return;
         }
-        final asset = Asset.fromMap(Map<String, Object?>.from(decoded));
-        // The Windows repository assigns the canonical code using its own
-        // AUTOINCREMENT sequence when this UUID is first accepted.
-        final applied = await _assetRepository.upsertFromSync(asset);
-        if (!applied) {
-          await _sendJson(request.response, 409, {'error': 'Asset could not be applied.', 'uuid': asset.uuid});
+        final assetMap = Map<String, Object?>.from(decoded);
+        final uuid = assetMap['uuid'];
+        final assetCode = assetMap['asset_code'];
+
+        if (uuid is! String ||
+            uuid.trim().isEmpty ||
+            (assetCode != null && assetCode is! String)) {
+          await _sendJson(request.response, 400, {
+            'error':
+                'A valid asset UUID and optional string asset code are required.',
+          });
           return;
         }
-        await _sendJson(request.response, 200, {'status': 'ok', 'uuid': asset.uuid});
+        final incoming = Asset.fromMap(assetMap);
+        try {
+          final canonical = await _assetRepository.reconcileFromSync(incoming);
+          await _sendJson(request.response, 200, {
+            'status': 'ok',
+            'uuid': canonical.uuid,
+            'asset_code': canonical.assetCode,
+            'canonical_asset': canonical.toMap()..remove('id'),
+          });
+        } on StateError catch (error) {
+          await _sendJson(request.response, 409, {
+            'error': error.message,
+            'uuid': incoming.uuid,
+          });
+        }
         return;
       }
       if (request.method == 'GET' && request.uri.path == '/api/customers') {
@@ -352,21 +384,22 @@ class SyncServer {
           return;
         }
 
-        final customer = Customer.fromMap(Map<String, Object?>.from(decoded));
-
-        final applied = await _customerRepository.upsertFromSync(customer);
-
-        if (!applied) {
-          await _sendJson(request.response, 409, {
-            'error': 'Customer could not be applied.',
-            'uuid': customer.uuid,
+        final customerMap = Map<String, Object?>.from(decoded);
+        final uuid = customerMap['uuid'];
+        if (uuid is! String || uuid.trim().isEmpty) {
+          await _sendJson(request.response, 400, {
+            'error': 'A valid customer UUID is required.',
           });
           return;
         }
 
+        final customer = Customer.fromMap(customerMap);
+        final canonical = await _customerRepository.reconcileFromSync(customer);
+
         await _sendJson(request.response, 200, {
           'status': 'ok',
-          'uuid': customer.uuid,
+          'uuid': canonical.uuid,
+          'canonical_customer': canonical.toMap()..remove('id'),
         });
         return;
       }
@@ -393,49 +426,53 @@ class SyncServer {
           return;
         }
 
-        final syncInvoice =
-            SyncInvoice.fromMap(Map<String, Object?>.from(decoded),
-              customerId: 0,
-              orderId: 0,
-            );
-
-        final customerUuid = syncInvoice.invoice.customerUuid;
-        final customer = customerUuid == null
-            ? null
-            : await _customerRepository.getByUuid(customerUuid);
-        final order = (await _orderRepository.getAll())
-            .where((candidate) => candidate.uuid == syncInvoice.invoice.orderUuid)
-            .cast()
-            .toList();
-
-        if (customer == null || order.isEmpty) {
-          await _sendJson(request.response, 409, {
-            'error': 'Invoice customer or order does not exist.',
-            'uuid': syncInvoice.invoice.uuid,
+        final map = Map<String, Object?>.from(decoded);
+        final uuid = map['uuid'];
+        final invoiceNumber = map['invoice_number'];
+        final customerUuid = map['customer_uuid'];
+        final orderUuid = map['order_uuid'];
+        if (uuid is! String ||
+            uuid.trim().isEmpty ||
+            invoiceNumber is! String ||
+            invoiceNumber.trim().isEmpty ||
+            customerUuid is! String ||
+            customerUuid.trim().isEmpty ||
+            orderUuid is! String ||
+            orderUuid.trim().isEmpty) {
+          await _sendJson(request.response, 400, {
+            'error': 'Invoice UUID, number, customer and order are required.',
           });
           return;
         }
 
-        final applied = await _invoiceRepository.upsertFromSync(
-          syncInvoice.invoice.copyWith(
-            customerId: customer.id!,
-            orderId: order.first.id!,
-          ),
-          syncInvoice.items,
+        final syncInvoice = SyncInvoice.fromMap(
+          map,
+          customerId: 0,
+          orderId: 0,
         );
 
-        if (!applied) {
+        try {
+          final canonical = await _invoiceRepository.reconcileFromSync(
+            syncInvoice.invoice,
+            syncInvoice.items,
+          );
+          final canonicalPayload = SyncInvoice(
+            invoice: canonical.invoice,
+            items: canonical.items,
+          ).toMap();
+
+          await _sendJson(request.response, 200, {
+            'status': 'ok',
+            'uuid': canonical.invoice.uuid,
+            'invoice_number': canonical.invoice.invoiceNumber,
+            'canonical_invoice': canonicalPayload,
+          });
+        } on StateError catch (error) {
           await _sendJson(request.response, 409, {
-            'error': 'Invoice could not be applied.',
+            'error': error.message,
             'uuid': syncInvoice.invoice.uuid,
           });
-          return;
         }
-
-        await _sendJson(request.response, 200, {
-          'status': 'ok',
-          'uuid': syncInvoice.invoice.uuid,
-        });
         return;
       }
 
@@ -461,25 +498,48 @@ class SyncServer {
           return;
         }
 
-        final syncBill = SyncBill.fromMap(Map<String, Object?>.from(decoded));
-
-        final applied = await _billRepository.upsertFromSync(
-          syncBill.bill,
-          syncBill.items,
-        );
-
-        if (!applied) {
-          await _sendJson(request.response, 409, {
-            'error': 'Bill could not be applied.',
-            'uuid': syncBill.bill.uuid,
+        final map = Map<String, Object?>.from(decoded);
+        final uuid = map['uuid'];
+        final billNumber = map['bill_number'];
+        final customerUuid = map['customer_uuid'];
+        final orderUuid = map['order_uuid'];
+        if (uuid is! String ||
+            uuid.trim().isEmpty ||
+            billNumber is! String ||
+            billNumber.trim().isEmpty ||
+            customerUuid is! String ||
+            customerUuid.trim().isEmpty ||
+            (orderUuid != null &&
+                (orderUuid is! String || orderUuid.trim().isEmpty))) {
+          await _sendJson(request.response, 400, {
+            'error': 'Bill UUID, number and customer are required.',
           });
           return;
         }
 
-        await _sendJson(request.response, 200, {
-          'status': 'ok',
-          'uuid': syncBill.bill.uuid,
-        });
+        final syncBill = SyncBill.fromMap(map);
+        try {
+          final canonical = await _billRepository.reconcileFromSync(
+            syncBill.bill,
+            syncBill.items,
+          );
+          final canonicalPayload = SyncBill(
+            bill: canonical.bill,
+            items: canonical.items,
+          ).toMap();
+
+          await _sendJson(request.response, 200, {
+            'status': 'ok',
+            'uuid': canonical.bill.uuid,
+            'bill_number': canonical.bill.billNumber,
+            'canonical_bill': canonicalPayload,
+          });
+        } on StateError catch (error) {
+          await _sendJson(request.response, 409, {
+            'error': error.message,
+            'uuid': syncBill.bill.uuid,
+          });
+        }
         return;
       }
 
@@ -519,94 +579,49 @@ class SyncServer {
 
         final map = Map<String, Object?>.from(decoded);
         final customerUuid = map['customer_uuid'] as String?;
-        if (customerUuid == null) {
+        final orderUuid = map['uuid'];
+        final orderNumber = map['order_number'];
+        if (customerUuid == null ||
+            customerUuid.trim().isEmpty ||
+            orderUuid is! String ||
+            orderUuid.trim().isEmpty ||
+            orderNumber is! String ||
+            orderNumber.trim().isEmpty) {
           await _sendJson(request.response, 400, {
-            'error': 'Order customer is required.',
+            'error': 'Order UUID, number and customer are required.',
           });
           return;
         }
 
-        final customer = await _customerRepository.getByUuid(customerUuid);
-        if (customer == null) {
-          await _sendJson(request.response, 409, {
-            'error': 'Order customer does not exist.',
-            'uuid': map['uuid'],
-          });
-          return;
-        }
-
-        var syncOrder = SyncOrder.fromMap(
+        final syncOrder = SyncOrder.fromMap(
           map,
-          customerId: customer.id!,
+          customerId: 0,
         );
 
-        final existingOrders = await _orderRepository.getAll();
-        final existingByUuid = existingOrders
-            .where((candidate) => candidate.uuid == syncOrder.order.uuid)
-            .firstOrNull;
-
-        // A retry for an existing UUID must never replace its Windows-assigned
-        // number with a stale or newly proposed client value. Reconcile against
-        // the canonical row before checking number collisions.
-        if (existingByUuid != null) {
-          syncOrder = SyncOrder(
-            order: syncOrder.order.copyWith(
-              orderNumber: existingByUuid.orderNumber,
-            ),
-            items: syncOrder.items,
-            customerUuid: syncOrder.customerUuid,
+        try {
+          final canonical = await _orderRepository.reconcileFromSync(
+            syncOrder.order,
+            syncOrder.items,
+            customerUuid: customerUuid,
           );
-        }
+          final canonicalPayload = SyncOrder(
+            order: canonical.order,
+            items: canonical.items,
+            customerUuid: canonical.customerUuid,
+          ).toMap();
 
-        final numberOwner = existingOrders
-            .where(
-              (candidate) =>
-                  candidate.orderNumber == syncOrder.order.orderNumber &&
-                  candidate.uuid != syncOrder.order.uuid,
-            )
-            .firstOrNull;
-
-        // UUID is the sync identity. If a genuinely new offline order happens
-        // to have the same locally generated order number as an existing
-        // Windows order, allocate the next Windows order number instead of
-        // failing on SQLite's UNIQUE constraint.
-        if (numberOwner != null) {
-          if (existingByUuid == null) {
-            final nextNumber = _nextAvailableOrderNumber(existingOrders);
-            syncOrder = SyncOrder(
-              order: syncOrder.order.copyWith(orderNumber: nextNumber),
-              items: syncOrder.items,
-              customerUuid: syncOrder.customerUuid,
-            );
-          } else {
-            await _sendJson(request.response, 409, {
-              'error':
-                  'Order number conflicts with another order on Windows.',
-              'uuid': syncOrder.order.uuid,
-              'order_number': syncOrder.order.orderNumber,
-            });
-            return;
-          }
-        }
-
-        final applied = await _orderRepository.upsertFromSync(
-          syncOrder.order,
-          syncOrder.items,
-        );
-
-        if (!applied) {
+          await _sendJson(request.response, 200, {
+            'status': 'ok',
+            'uuid': canonical.order.uuid,
+            'order_number': canonical.order.orderNumber,
+            'canonical_order': canonicalPayload,
+          });
+        } on StateError catch (error) {
           await _sendJson(request.response, 409, {
-            'error': 'Order could not be applied.',
+            'error': error.message,
             'uuid': syncOrder.order.uuid,
           });
-          return;
         }
-
-        await _sendJson(request.response, 200, {
-          'status': 'ok',
-          'uuid': syncOrder.order.uuid,
-          'order_number': syncOrder.order.orderNumber,
-        });
         return;
       }
 
@@ -679,23 +694,13 @@ class SyncServer {
       await _sendJson(request.response, 400, {
         'error': 'Malformed request body.',
       });
-    } catch (e) {
+    } catch (e, stackTrace) {
+      // ignore: avoid_print
+      print('SyncServer request failed: $e\n$stackTrace');
       await _sendJson(request.response, 500, {
         'error': 'Internal server error',
       });
     }
-  }
-
-  String _nextAvailableOrderNumber(List<Order> orders) {
-    var highest = 0;
-    for (final order in orders) {
-      if (!order.orderNumber.startsWith('ORD-')) continue;
-      final number = int.tryParse(order.orderNumber.substring(4));
-      if (number != null && number > highest) {
-        highest = number;
-      }
-    }
-    return 'ORD-${(highest + 1).toString().padLeft(6, '0')}';
   }
 
   Future<Object?> _readJsonBody(HttpRequest request) async {
