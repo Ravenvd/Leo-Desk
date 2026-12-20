@@ -118,7 +118,7 @@ void main() {
     final allBills = await bills.getAll();
     expect(allBills, hasLength(1));
     expect(allBills.single.uuid, 'later-local');
-    expect(allBills.single.billNumber, 'BILL-LATE');
+    expect(allBills.single.billNumber, 'PENDING-later-local');
 
     final items = await bills.getItems(allBills.single.id!);
     expect(items, hasLength(1));
@@ -164,7 +164,7 @@ void main() {
     final allBills = await bills.getAll();
     expect(allBills, hasLength(1));
     expect(allBills.single.uuid, 'z-local');
-    expect(allBills.single.billNumber, 'BILL-Z');
+    expect(allBills.single.billNumber, 'PENDING-z-local');
     expect((await bills.getItems(allBills.single.id!)).single.uuid,
         'z-local-item');
   });
