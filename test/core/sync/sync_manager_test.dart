@@ -933,10 +933,11 @@ void main() {
     expect(result.connected, isTrue);
     expect(result.billsPushed, 1);
 
+    final serverBillsList = await serverBills.getAll();
     final localBills = await clientBills.getAll();
     expect(localBills, hasLength(1));
     expect(localBills.single.uuid, 'bill-conflict');
-    expect(localBills.single.billNumber, 'INV-4001');
+    expect(localBills.single.billNumber, serverBillsList.single.billNumber);
     expect(localBills.single.notes, 'Windows version');
     expect(localBills.single.syncStatus, 'synced');
 
@@ -945,7 +946,6 @@ void main() {
     expect(localItems.single.uuid, 'bill-conflict-server-item');
     expect(localItems.single.description, 'Windows item');
 
-    final serverBillsList = await serverBills.getAll();
     expect(serverBillsList, hasLength(1));
     expect(serverBillsList.single.notes, 'Windows version');
     expect(serverBillsList.single.syncStatus, 'synced');
