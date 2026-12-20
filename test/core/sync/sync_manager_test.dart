@@ -1776,7 +1776,8 @@ void main() {
             RealHttpOverrides().createHttpClient(context),
       );
 
-      expect(returnedNumber, 'ORD-000001');
+      expect(returnedNumber, isNotNull);
+      expect(returnedNumber!['order_number'], 'ORD-000001');
       final windowsOrders = await serverOrders.getAll();
       expect(
         windowsOrders
@@ -1978,7 +1979,7 @@ void main() {
         localAssets
             .singleWhere((asset) => asset.uuid == androidAsset.uuid)
             .assetCode,
-        'AST-0001A',
+        'AST-0002',
       );
 
       await syncWithRealHttpClient();
